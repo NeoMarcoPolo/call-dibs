@@ -35,6 +35,7 @@ if verb == "clean" and state.get("later"):
     sys.exit()
 print(json.dumps({"free": state["free"], "env": {"JOB_ENV": claim.get("id")},
                   "used": {"used": state.get("used", {}), "outputs": state.get("outputs", [])},
+                  "have": {"have": state.get("have", {}), "had": state.get("had", [])},
                   "stop": {}, "clean": {"deleted": [OUT], "left": []}}[verb]))
 '''
 SLEEP = [sys.executable, "-c", "import time; time.sleep(30)"]
@@ -146,6 +147,74 @@ class PoolTest(unittest.TestCase):
         self.state(used={"mem": 0})  # gave its 10 back, and may take them again
         self.assertEqual(self.dibs("claim", "mac:mem=8", owner="b").returncode, 2)
         self.assertEqual(self.dibs("claim", "mac:mem=7", owner="b").returncode, 0)
+
+    # --- output that is already there
+
+    def test_rebuild_claims_what_is_missing_but_at_least_a_quarter(self):
+        for there, still in ((12, 8), (18, 5), (30, 5)):  # "out" takes 20 GB in all
+            with self.subTest(there=there):
+                self.state(have={"disk": there}, had=[self.out], used={"disk": there},
+                           free={"mem": 27, "disk": 10 + still - 1})
+                r = self.dibs("run", "mac:out", "--", *OK, owner="a")
+                self.assertEqual(r.returncode, 2)
+                self.assertIn(f"1 GB disk short (needs {still}, {still - 1} left; "
+                              f"{there} is there already)", r.stderr)
+                self.state(free={"mem": 27, "disk": 10 + still})
+                p = self.run_job("out", owner="a")
+                self.assertTrue(self.running("a"))
+                self.assertEqual(self.left()["disk"], 0)
+                p.terminate()
+                p.wait(timeout=15)
+
+    def test_run_on_a_claim_that_is_there_never_waits_for_a_quarter_more(self):
+        self.state(have={"disk": 18}, had=[self.out], free={"mem": 27, "disk": 30})
+        self.assertEqual(self.dibs("claim", "mac:out", owner="a").returncode, 0)
+        self.run_job("out", owner="a")
+        self.assertTrue(self.running("a"))
+        self.assertEqual(self.left()["disk"], 30 - 10 - 5)  # and gives the rest back
+        self.assertIn("a: out, 1 GB mem, 23 GB disk (18 was there) (",
+                      self.dibs("status", "mac").stdout)
+
+    def test_rebuild_that_cleans_first_keeps_its_room(self):
+        self.pool(reserve={"mem": 6, "disk": 10}, measure_every=0.3)
+        self.state(have={"disk": 12}, had=[self.out], used={"disk": 12},
+                   free={"mem": 27, "disk": 18})
+        self.run_job("out", owner="a")
+        self.assertTrue(self.running("a"))
+        self.state(used={"disk": 0}, free={"mem": 27, "disk": 30})  # it deleted the old 12
+        self.assertTrue(self.wait_for(lambda: self.claims()[0]["used"].get("disk") == 0))
+        self.assertEqual(self.left()["disk"], 0)
+
+    def test_output_deleted_while_waiting_no_longer_counts(self):
+        self.state(have={"disk": 18}, had=[self.out], free={"mem": 27, "disk": 12})
+        self.run_job("out", owner="a")
+        self.assertTrue(self.wait_for(self.tickets))
+        self.state(have={}, had=[], free={"mem": 27, "disk": 20})  # 10 left, but it needs 20 now
+        self.assertTrue(self.wait_for(lambda: len(self.calls("have")) > 1))
+        time.sleep(1.5)
+        self.assertEqual(self.claims(), [])
+        self.state(free={"mem": 27, "disk": 30})
+        self.assertTrue(self.running("a"))
+
+    def test_waiter_ahead_counts_what_it_has(self):
+        self.state(have={"disk": 18}, had=[self.out], free={"mem": 27, "disk": 14})
+        p = self.spawn("run", "--wait", "--poll", "30", "mac:out", "--", *SLEEP, owner="a")
+        self.assertTrue(self.wait_for(self.tickets))
+        self.addCleanup(lambda: p.poll() is None and (p.terminate(), p.wait(timeout=15)))
+        self.state(free={"mem": 27, "disk": 17})  # 7 left: a can go with its 5, so 2 for others
+        self.assertEqual(self.dibs("claim", "mac:disk=3", owner="b").returncode, 2)
+        self.assertEqual(self.dibs("claim", "mac:disk=2", owner="b").returncode, 0)
+
+    def test_full_size_without_a_command_or_an_answer(self):
+        self.state(have={"disk": 18}, had=[self.out], free={"mem": 27, "disk": 29})
+        r = self.dibs("claim", "mac:out", owner="a")
+        self.assertIn("(needs 20, 19 left)", r.stderr)
+        self.assertEqual(self.dibs("run", "mac:small", "--", *OK, owner="a").returncode, 0)
+        self.assertEqual(self.calls("have"), [])  # nothing to look for: no command, or no disk
+        self.state(broken="have")
+        r = self.dibs("run", "mac:out", "--", *OK, owner="a")
+        self.assertIn("(needs 20, 19 left)", r.stderr)
+        self.assertEqual(len(self.calls("have")), 1)
 
     # --- the line
 

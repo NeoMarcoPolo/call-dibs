@@ -69,6 +69,7 @@ BUSY_WAIT = 10  # seconds to wait out another process holding a lock file (Windo
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 POOLS = LEDGER / "pools"  # one folder per pool, one file per claim
 LAPSE = 15 * 60  # seconds a pool claim may sit there before anything runs on it
+REBUILD = 0.25  # a job that writes over its old output still needs this share of its size
 
 
 def now_iso():
@@ -668,6 +669,29 @@ def other_outputs(claims, c):
     return sorted({p for other in claims if other["id"] != c["id"] for p in other["outputs"]})
 
 
+def find_old_output(wants, argv):
+    """What earlier runs of this command left on disk is written over, so the claim only
+    needs room for the rest. The helper finds it; if it can't, the job needs its full size."""
+    for pool, w in wants.items():
+        cfg, have, had = pool_config(pool), None, None
+        if only(w["want"], cfg["keep"]):
+            try:
+                got = ask_helper(cfg, "have", {**w, "argv": argv, "cwd": os.getcwd()}, timeout=60)
+                have, had = got.get("have"), got.get("had")
+            except HelperError:
+                pass  # this is optional for a helper
+        known = (isinstance(have, dict) and all(is_amount(v) for v in have.values())
+                 and isinstance(had, list))
+        w["have"], w["had"] = (only(have, cfg["keep"]), had) if known else ({}, [])
+
+
+def in_all(w):
+    """What the job may take in all, with the output that is there already."""
+    have = w.get("have") or {}
+    return {k: max(v, have[k] + v * REBUILD) if have.get(k) else v
+            for k, v in w["want"].items()}
+
+
 class Room:
     """What is left in each pool, seen once, for one look at the line."""
 
@@ -703,10 +727,10 @@ class Room:
         return self.pools[pool]
 
     def extra(self, pool, w, owner):
-        """What this claim needs on top of what its owner already holds for it."""
-        c = reusable(self.look(pool)["claims"], owner, w)
-        extra = {k: v - (max(unused(c, k), 0) + c["used"].get(k, 0) if c else 0)
-                 for k, v in w["want"].items()}
+        """What this claim needs on top of what is there or its owner already holds for it."""
+        c, have = reusable(self.look(pool)["claims"], owner, w), w.get("have") or {}
+        extra = {k: v - max(have.get(k, 0), c["used"].get(k, 0) if c else 0)
+                 - (unused(c, k) if c else 0) for k, v in in_all(w).items()}
         return {k: v for k, v in extra.items() if v > 0}
 
     def missing(self, pool, extra):
@@ -760,8 +784,10 @@ class Room:
             for k, v in extra.items():
                 left = max(p["left"].get(k, 0), 0)
                 if k in missing:
+                    there = (w.get("have") or {}).get(k)
                     why.append(f"{pool}: {amount(v - left, unit)} {k} short "
-                               f"(needs {amount(v)}, {amount(left)} left)")
+                               f"(needs {amount(v)}, {amount(left)} left"
+                               + (f"; {amount(there)} is there already)" if there else ")"))
                 elif k in p["first"]:
                     t = p["first"][k]
                     why.append(f"{pool}: {k} goes first to {t['owner']} "
@@ -801,7 +827,10 @@ def take_pools(a, room, wants, devices, owner, group):
                       "used": {}, "outputs": [], "last_used": None, "group": None, "note": None}
             undo.append((pool, before, c))
             c.pop("ended", None)
-            c.update(roots=[], job=w["job"], root=w["root"], want=w["want"], hold=dict(w["want"]), peak={},
+            there = {k: max(v, c["used"].get(k, 0)) for k, v in (w.get("have") or {}).items()}
+            c.update(roots=[], job=w["job"], root=w["root"], want=w["want"], hold=in_all(w),
+                     used={**c["used"], **there}, have=w.get("have") or {},
+                     had=w.get("had") or [], peak={},
                      t=time.time(), note=a.note or c["note"], group=group or c["group"],
                      host=socket.gethostname().split(".")[0], doing=None)
             if getattr(a, "running", False):
@@ -939,7 +968,7 @@ def run_in_pool(a, argv):
                                 and all(v <= c["hold"].get(k, 0) for k, v in want.items())
                                 for c in pool_claims(pool)):
         return subprocess.call(argv)  # inside a run that already claimed enough
-    a.running = True
+    a.running, a.pool_argv = True, argv
     rc = cmd_claim(a)
     if rc != 0:
         return rc
@@ -1033,7 +1062,9 @@ def claim_line(c, unit):
     state = {"run": ", running", "clean": ", being cleaned", "gone": ", died"}.get(
         c.get("doing"), ", output kept" if c["outputs"] else "")
     note = f' — "{c["note"]}"' if c.get("note") else ""
-    held = f", {amounts(c['hold'], unit)}" if c["hold"] else ""
+    have = c.get("have") or {}
+    held = "".join(f", {amount(v, unit)} {k}" + (f" ({amount(have[k])} was there)" if have.get(k)
+                                                 else "") for k, v in c["hold"].items())
     return f"{c['owner']}: {c['job']}{held} ({age_str(c['since'])}{state}){note}"
 
 
@@ -1141,8 +1172,13 @@ def cmd_claim(a):
     tried_to_join = False  # only attempt join_line() once; never re-retry per poll
     term_installed = False
     term_prev_handler = signal.SIG_DFL
+    argv = getattr(a, "pool_argv", None)  # only `run` has one
+    if argv:
+        find_old_output(wants, argv)
+    just_looked = True
     try:
         while True:
+            look_again = False
             if wants:
                 with ledger_lock():
                     for pool in wants:
@@ -1154,10 +1190,18 @@ def cmd_claim(a):
                                or room.why_not(wants, owner))
                         if why:
                             break
-                    why = why or take_pools(a, room, wants, devices, owner, group)
+                    # Someone may have deleted the old output while we waited.
+                    look_again = not (why or just_looked) and any(w.get("had")
+                                                                  for w in wants.values())
+                    if not look_again:
+                        why = why or take_pools(a, room, wants, devices, owner, group)
             else:
                 why = (busy_reason(devices, owner, ticket and ticket["id"])
                        or take_all(devices, owner, a.note, group))
+            just_looked = look_again
+            if look_again:
+                find_old_output(wants, argv)
+                continue
             if why is None:
                 # A pool job's own output stays clean, so it can be piped.
                 out = sys.stderr if getattr(a, "running", False) else sys.stdout
