@@ -18,6 +18,8 @@ Owner id:    $DIBS_OWNER (default user@host:pid<ppid> — set a stable one!)
 Resources:   $DIBS_DIR/resources.json — you write it by hand, once:
              {"gpu-0": "the shared GPU", "phone-a": "test phone"}
              Only defined names can be claimed. dibs never edits this file.
+             It can also name a helper that says which devices are connected
+             right now (see README, "Devices that come and go").
 
 Claiming several resources in one call takes them all-or-nothing and forms
 a group (auto-named, or `--as NAME`); release the group to drop them all:
@@ -69,6 +71,7 @@ STALE = 15  # seconds without a heartbeat before a waiter counts as gone
 BUSY_WAIT = 10  # seconds to wait out another process holding a lock file (Windows)
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 POOLS = LEDGER / "pools"  # one folder per pool, one file per claim
+DEVICES = LEDGER / "devices.json"  # connected devices seen so far: name -> id, and since when gone
 LAPSE = 15 * 60  # seconds a pool claim may sit there before anything runs on it
 REBUILD = 0.25  # a job that writes over its old output still needs this share of its size
 
@@ -167,25 +170,27 @@ NO_REGISTRY = (f"dibs: no resources defined yet. Create {LEDGER / 'resources.jso
                'by hand, e.g. {"gpu-0": "the shared GPU", "phone-a": "test phone"}')
 
 
-def check_names(names):
-    """Validate claim targets against the registry; return sorted, deduped."""
+def check_names(names, live):
+    """Every claim target must be in the registry or a device seen before."""
     reg = registry()
     if not reg:
         raise SystemExit(NO_REGISTRY)
+    known = {n for n, entry in reg.items() if not is_device_list(entry)}
+    known |= {n for n, d in live.items() if not d.get("unnamed")}
     for name in names:
-        if name not in reg:
+        if name not in known:
             raise SystemExit(f"dibs: {name!r} is not defined in resources.json "
-                             f"(known: {', '.join(sorted(reg))})")
-    return sorted(set(names))
+                             f"(known: {', '.join(sorted(known))})")
 
 
 def split_names(names):
     """Claim targets as (devices, wants): wants maps each pool to the job,
     the amounts it needs and the checkout it is for."""
-    devices, wants = [], {}
+    devices, wants, reg = [], {}, registry() or {}
+    live = live_devices(start=any(n.partition(":")[0] not in reg for n in names))
     for name in names:
         pool, colon, ask = name.partition(":")
-        check_names([pool])
+        check_names([pool], live)
         cfg = pool_config(pool)
         if cfg is None:
             if colon:
@@ -224,8 +229,9 @@ def checkout():
 def holder_line(resource, rec):
     note = f' — "{rec["note"]}"' if rec.get("note") else ""
     grp = f" [group {rec['group']}]" if rec.get("group") else ""
+    gone = f" · {rec['missing']}" if rec.get("missing") else ""
     return (f"{resource}: held by {rec['owner']} "
-            f"since {rec['since']} ({age_str(rec['since'])} ago){note}{grp}")
+            f"since {rec['since']} ({age_str(rec['since'])} ago){note}{grp}{gone}")
 
 
 def queue_line(resource, waiting):
@@ -235,20 +241,28 @@ def queue_line(resource, waiting):
     return "  queue: " + ", ".join(one(w) for w in waiting)
 
 
-def ledger_rows():
-    """All resources: registry entries plus any live locks, each with the
-    line waiting for it (the "waiting" key only when someone waits)."""
-    reg = registry() or {}
+def ledger_rows(asked=()):
+    """All resources: registry entries, connected devices and any live locks,
+    each with the line waiting for it (the "waiting" key only when someone
+    waits). A device that is gone is left out unless someone holds it, waits
+    for it or `asked` for it."""
+    reg, live = registry() or {}, live_devices()
     rows = {name: {"resource": name, "description": desc}
             for name, desc in sorted(reg.items())
             if isinstance(desc, str) or pool_config(name, reg)}  # lists are groups
     for name in rows:
         if not isinstance(reg[name], str):
             rows[name] = pool_row(name)
+    for name, d in live.items():
+        rows[name] = {"resource": name, "description": d.get("what", "")}
+        if not d["there"]:
+            rows[name]["missing"] = d["why"]
+    rows = dict(sorted(rows.items()))
     for rec in current_locks():
         name = rec["resource"]
         desc = reg.get(name, "")
-        rec.setdefault("description", desc if isinstance(desc, str) else "")
+        if name not in rows:
+            rec.setdefault("description", desc if isinstance(desc, str) else "")
         rows[name] = {**rows.get(name, {}), **rec}
     for t in live_tickets():
         for r in t["resources"]:
@@ -256,7 +270,8 @@ def ledger_rows():
                 "waiting", []).append(
                 {k: t[k] for k in ("owner", "since", "note", "resources", "host", "wants")
                  if k in t})
-    return list(rows.values())
+    return [r for name, r in rows.items() if r.get("owner") or r.get("waiting")
+            or name in asked or "gone" not in live.get(name, {})]
 
 
 def try_claim_one(resource, owner, note, group=None):
@@ -351,8 +366,9 @@ def next_in_line(resources, owner, me=None, room=None):
     elsewhere reserves nothing. Without a ticket (`me`) a claim stands at
     the back of the line. Tickets never block their own owner.
 
-    `room` is what is left in each pool: a waiter ahead that fits has its
-    amounts set aside, one that doesn't fit just waits."""
+    `room` is what is there right now: a waiter ahead that fits in the pools
+    has its amounts set aside, and one that doesn't fit, or whose device is
+    not connected, just waits."""
     room = room or Room()
     taken = {rec["resource"]: rec.get("owner") for rec in current_locks()}
     for t in live_tickets():
@@ -360,7 +376,8 @@ def next_in_line(resources, owner, me=None, room=None):
             break
         wants = t.get("wants") if isinstance(t.get("wants"), dict) else {}
         devices = [r for r in t["resources"] if r not in wants]
-        if any(taken.get(r, t["owner"]) != t["owner"] for r in devices):
+        if any(taken.get(r, t["owner"]) != t["owner"] or room.missing_device(r)
+               for r in devices):
             continue
         if not room.set_aside(wants, t, mine=t["owner"] == owner):
             continue
@@ -372,10 +389,15 @@ def next_in_line(resources, owner, me=None, room=None):
 
 def busy_reason(resources, owner, me=None, room=None):
     """Why this claim can't go ahead right now, or None if it can try."""
+    room = room or Room()
+    check_names(resources, room.devices())  # one may be deleted while we wait
     for r in resources:
         rec = read_lock(lock_path(r))
         if rec and rec.get("owner") != owner:
             return holder_line(r, rec)
+    for r in resources:
+        if room.missing_device(r):
+            return f"{r}: {room.missing_device(r)}"
     t = next_in_line(resources, owner, me, room)
     if t is None:
         return None
@@ -399,12 +421,209 @@ def take_all(resources, owner, note, group):
     return None
 
 
+# --- devices that come and go -------------------------------------------------
+
+def is_device_list(entry):
+    return isinstance(entry, dict) and "devices" in entry
+
+
+def device_helper(loaded={}):
+    """The module that knows what is connected to this machine, or None."""
+    path = next((os.path.expanduser(e["devices"]) for e in (registry() or {}).values()
+                 if is_device_list(e)), None)
+    if path and path not in loaded:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("dibs_devices", path)
+        module = importlib.util.module_from_spec(spec)
+        sys.dont_write_bytecode = True
+        spec.loader.exec_module(module)
+        loaded[path] = module
+    return loaded.get(path)
+
+
+def live_devices(start=False):
+    """{name: {"kind", "id", "what", "there", "why"?, "gone"?}}: every device
+    seen so far and whether it can be used right now. A new one gets its name
+    here and keeps it. `start` lets the helper start what it needs to look."""
+    if not any(is_device_list(e) for e in (registry() or {}).values()):
+        return {}
+    live, news = match_devices(start)
+    if news is not None:  # look again under the lock: someone may have seen something newer
+        with ledger_lock(DEVICES.with_suffix(".lock")):
+            live, news = match_devices(start, naming=True)
+            if news is not None:
+                tmp = DEVICES.with_name(f"{DEVICES.name}.tmp-{os.getpid()}")
+                tmp.write_text(json.dumps(news, indent=2))
+                os.replace(tmp, DEVICES)
+    return live
+
+
+def match_devices(start, naming=False):
+    """What is connected, matched with the devices seen before. Returns the
+    live devices, and what to remember from now on if that changed."""
+    try:
+        known = json.loads(DEVICES.read_text())
+    except FileNotFoundError:
+        known = {}
+    except ValueError as e:  # edited by hand; writing over it would lose the names
+        raise SystemExit(f"dibs: {DEVICES} is not valid JSON: {e}")
+    before = json.dumps(known)
+    try:
+        helper = device_helper()
+        found, failed = helper.look(start)
+        live = match(known, found, failed, set(helper.FORGET), helper.name if naming else None)
+    except Exception as e:  # whatever is wrong with it, claims in line keep their place
+        known = json.loads(before)
+        live = match(known, [], {d["kind"]: e for d in known.values()})
+    return live, None if json.dumps(known) == before else known
+
+
+def match(known, found, failed, forget=(), ask_name=None):
+    """Update `known` with what was found, and return the live devices."""
+    live, reg = {}, registry() or {}
+    names = {(d["kind"], d["id"]): name for name, d in known.items()}
+    found = {(d["kind"], d["id"]): dict(d, there=d["there"] is True) for d in found}
+    for name, d in list(known.items()):
+        if (d["kind"], d["id"]) in found:
+            continue
+        if d["kind"] in failed:
+            why = f"can't tell if it is connected ({failed[d['kind']]})"
+        elif d["kind"] in forget:
+            del known[name]
+            continue
+        else:
+            since = d.setdefault("gone", now_iso())
+            why = f"not connected since {since} ({age_str(since)} ago)"
+        live[name] = {**d, "there": False, "why": why}
+    for key, d in found.items():
+        name, taken = names.get(key), {*known, *live, *reg}
+        if not d["there"]:
+            d["why"] = d.get("why") or "not ready"
+        if name is None and not d["there"]:  # it can't tell us what it is yet
+            live[free_name(d["id"], taken)] = dict(d, unnamed=True)
+            continue
+        if name is None:
+            what = d["kind"]
+            if ask_name:
+                try:
+                    what = str(ask_name(d) or what)
+                except Exception:
+                    pass
+            name = free_name(what, taken)
+            known[name] = {"kind": d["kind"], "id": d["id"], "what": what}
+        known[name].pop("gone", None)
+        live[name] = {**known[name], **d}
+    return live
+
+
+def free_name(what, taken):
+    """'Pixel 3' -> 'pixel-3', or 'pixel-3-2' if that is taken."""
+    base = re.sub(r"[^a-z0-9._]+", "-", re.sub("['\u2019]", "", what.lower())).strip("-._")
+    base = name = base or "device"
+    n = 1
+    while name in taken:
+        n += 1
+        name = f"{base}-{n}"
+    return name
+
+
+class Ears:
+    """Wakes a waiting claim the moment a claim is given back or a device comes
+    or goes. It may miss things (this system can't tell us, or the other side
+    stopped), so whoever waits still looks again every few seconds."""
+
+    def __init__(self, devices, every):
+        import select
+        self.select, self.every = select, every
+        self.kq, self.folders, self.lines, self.retry = None, {}, {}, None
+        if not hasattr(select, "kqueue"):
+            return
+        try:
+            self.kq = select.kqueue()
+            LEDGER.mkdir(parents=True, exist_ok=True)
+            self.watch(LEDGER)
+            if devices:
+                self.connect()
+        except Exception:
+            self.close()
+
+    def watch(self, folder):
+        if str(folder) in self.folders:
+            return
+        try:
+            fd = os.open(folder, getattr(os, "O_EVTONLY", os.O_RDONLY))
+        except OSError:
+            return
+        self.folders[str(folder)] = fd
+        s = self.select
+        self.kq.control([s.kevent(fd, s.KQ_FILTER_VNODE, s.KQ_EV_ADD | s.KQ_EV_CLEAR,
+                                  s.KQ_NOTE_WRITE)], 0)
+
+    def connect(self):
+        """Listen for devices, or listen again after the other side stopped."""
+        self.hang_up()
+        try:
+            helper = device_helper()
+            lines, folders = helper.listen() if helper else ([], [])
+        except Exception:
+            lines, folders = [None], []
+        for folder in folders:
+            self.watch(folder)
+        for line in filter(None, lines):
+            line.setblocking(False)
+            self.lines[line.fileno()] = line
+            self.kq.control([self.select.kevent(line, self.select.KQ_FILTER_READ)], 0)
+        self.retry = time.monotonic() + self.every if None in lines else None
+
+    def wait(self):
+        """Until something happened, or `every` seconds."""
+        try:
+            if self.retry and time.monotonic() >= self.retry:
+                self.connect()
+            events = self.kq.control(None, 16, self.every) if self.kq else None
+        except Exception:
+            self.close()
+            events = None
+        if events is None:
+            time.sleep(self.every)
+            return
+        for e in events:
+            if e.ident in self.lines and not read_some(self.lines[e.ident]):
+                self.lines.pop(e.ident).close()
+                self.retry = time.monotonic() + self.every
+        if events:
+            time.sleep(0.1)  # what belongs together arrives together
+
+    def hang_up(self):
+        for line in self.lines.values():
+            line.close()
+        self.lines = {}
+
+    def close(self):
+        self.hang_up()
+        for fd in self.folders.values():
+            os.close(fd)
+        if self.kq:
+            self.kq.close()
+        self.kq, self.folders, self.retry = None, {}, None
+
+
+def read_some(line):
+    """What it says doesn't matter, only that it spoke. False once it hung up."""
+    try:
+        return bool(line.recv(1 << 20))
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+
+
 # --- pools: resources you claim an amount of ---------------------------------
 
 def pool_config(name, reg=None):
     """The pool's settings, or None if `name` isn't a pool."""
     entry = (registry() or {} if reg is None else reg).get(name)
-    if not isinstance(entry, dict):
+    if not isinstance(entry, dict) or is_device_list(entry):
         return None
     cfg = {"pool": name, "description": "", "unit": "", "keep": [],
            "forget_after_hours": 24, "measure_every": 5, "helper_timeout": 5, **entry}
@@ -422,7 +641,8 @@ def is_amount(v):
 
 
 def pool_names():
-    return [n for n, v in (registry() or {}).items() if isinstance(v, dict)]
+    return [n for n, v in (registry() or {}).items()
+            if isinstance(v, dict) and not is_device_list(v)]
 
 
 class HelperError(Exception):
@@ -451,9 +671,12 @@ class ledger_lock:
     """Pool claims are checked and written one at a time, under this lock.
     The system drops it if we die."""
 
+    def __init__(self, path=POOLS / ".lock"):
+        self.path = path
+
     def __enter__(self):
-        POOLS.mkdir(parents=True, exist_ok=True)
-        self.fd = os.open(POOLS / ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
         lock_fd(self.fd)
 
     def __exit__(self, *exc):
@@ -706,12 +929,24 @@ def in_all(w, c=None):
 
 
 class Room:
-    """What is left in each pool, seen once, for one look at the line."""
+    """What is left in each pool and which devices are connected, seen once,
+    for one look at the line."""
 
     def __init__(self, measure_jobs=False):
         self.measure_jobs = measure_jobs
+        self.live = None
         self.pools = {}
         self.short = {}  # pool -> kinds the claim itself is short of
+
+    def devices(self):
+        if self.live is None:
+            self.live = live_devices()
+        return self.live
+
+    def missing_device(self, name):
+        """Why this device can't be used right now, or None."""
+        d = self.devices().get(name)
+        return None if d is None or d["there"] else d["why"]
 
     def look(self, pool):
         """{"left", "claims"}, or {"error"} when nobody can tell."""
@@ -1169,13 +1404,14 @@ def cmd_claim(a):
         group = "g-" + os.urandom(3).hex()
     if group and not NAME_RE.match(group):
         raise SystemExit(f"dibs: bad group name {group!r}")
-    if group and group in (registry() or {}):
+    if group and (group in (registry() or {}) or group in live_devices()):
         raise SystemExit(f"dibs: group name {group!r} is a resource name; pick another")
     deadline = time.time() + a.timeout if a.timeout else None
     ticket = beat = None
     tried_to_join = False  # only attempt join_line() once; never re-retry per poll
     term_installed = False
     term_prev_handler = signal.SIG_DFL
+    ears = Ears(devices, a.poll) if a.wait else None  # before the first look, so nothing slips by
     argv = getattr(a, "pool_argv", None)  # only `run` has one
     if argv:
         find_old_output(wants, argv)
@@ -1241,8 +1477,10 @@ def cmd_claim(a):
                 heartbeat(ticket)
             if wants and clean_forgotten(room):
                 continue
-            time.sleep(a.poll)
+            ears.wait()
     finally:
+        if ears:
+            ears.close()
         if beat:
             beat()
         if ticket:
@@ -1315,9 +1553,9 @@ def xbar_safe(s):
 
 
 def cmd_status(a):
-    rows = ledger_rows()
+    names = {n.partition(":")[0] for n in resolve_targets([a.resource])} if a.resource else ()
+    rows = ledger_rows(names)
     if a.resource:
-        names = {n.partition(":")[0] for n in resolve_targets([a.resource])}
         rows = [r for r in rows if r["resource"] in names]
         if not rows:
             if a.json:
@@ -1346,10 +1584,12 @@ def cmd_status(a):
                     print(f"--{xbar_safe(claim_line(c, r['unit']))}")
                 continue
             if not r.get("owner"):
-                print(f"{name} — free | color=#44a05d")
+                print(f"{name} — {xbar_safe(r['missing'])} | color=gray" if r.get("missing")
+                      else f"{name} — free | color=#44a05d")
                 continue
             note = f" · {xbar_safe(r['note'])}" if r.get("note") else ""
             grp = f" · {xbar_safe(r['group'])}" if r.get("group") else ""
+            grp += f" · {xbar_safe(r['missing'])}" if r.get("missing") else ""
             print(f"{name} — {xbar_safe(r['owner'])}{note}{grp} | color=#e05d44")
             if (plugin and isinstance(r["resource"], str)
                     and NAME_RE.match(r["resource"])):
@@ -1377,7 +1617,7 @@ def cmd_status(a):
             print(holder_line(r["resource"], r))
         else:
             desc = f"  ({r['description']})" if r.get("description") else ""
-            print(f"{r['resource']}: free{desc}")
+            print(f"{r['resource']}: {r.get('missing') or 'free'}{desc}")
         if r.get("waiting"):
             print(queue_line(r["resource"], r["waiting"]))
     return 0
@@ -1413,17 +1653,20 @@ def cmd_wait(a):
         if pool_config(name.partition(":")[0]):
             raise SystemExit(f"dibs: wait is for single things; use: dibs claim --wait {name}")
     deadline = time.time() + a.timeout if a.timeout else None
+    ears = Ears(True, a.poll)
     while True:
         resources = resolve_targets(a.resources)
         held = next(((r, rec) for r in resources
                      if (rec := read_lock(lock_path(r)))), None)
-        if held is None:
+        room = Room()
+        gone = next((f"{r}: {why}" for r in resources if (why := room.missing_device(r))), None)
+        if held is None and gone is None:
             print(", ".join(a.resources) + ": free")
             return 0
         if deadline and time.time() > deadline:
-            print("timeout: " + holder_line(*held), file=sys.stderr)
+            print("timeout: " + (holder_line(*held) if held else gone), file=sys.stderr)
             return 4
-        time.sleep(a.poll)
+        ears.wait()
 
 
 def cmd_run(a):
@@ -1481,6 +1724,7 @@ def cmd_run(a):
 
 
 def cmd_watch(a):
+    ears = Ears(True, a.poll)
     try:
         while True:
             rows = ledger_rows()
@@ -1493,12 +1737,14 @@ def cmd_watch(a):
                     print("  📦 " + pool_text(r).replace("\n", "\n  "))
                 elif r.get("owner"):
                     print("  🔴 " + holder_line(r["resource"], r))
+                elif r.get("missing"):
+                    print(f"  ⚪ {r['resource']}: {r['missing']}")
                 else:
                     print(f"  🟢 {r['resource']}: free")
                 if r.get("waiting"):
                     print("  " + queue_line(r["resource"], r["waiting"]))
             sys.stdout.flush()
-            time.sleep(a.poll)
+            ears.wait()
     except KeyboardInterrupt:
         return 0
 

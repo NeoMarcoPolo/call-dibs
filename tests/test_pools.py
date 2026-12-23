@@ -293,6 +293,9 @@ class PoolTest(unittest.TestCase):
                        owner="a")
         self.assertTrue(self.wait_for(self.tickets))
         self.addCleanup(lambda: p.poll() is None and (p.terminate(), p.wait(timeout=15)))
+        if hasattr(signal, "SIGSTOP"):  # or it hears the next line and starts
+            p.send_signal(signal.SIGSTOP)
+            self.addCleanup(p.send_signal, signal.SIGCONT)
         self.state(free={"mem": 27, "disk": 17})  # 7 left: a can go with its 5, so 2 for others
         self.assertEqual(self.dibs("claim", "mac:disk=3", owner="b").returncode, 2)
         self.assertEqual(self.dibs("claim", "mac:disk=2", owner="b").returncode, 0)

@@ -115,9 +115,44 @@ A waiter still blocked on something else doesn't hold up devices it isn't
 using yet, so a big multi-resource claim can still lose its turn to
 smaller ones.
 
+On macOS a waiting claim hears a release at once. Elsewhere it looks every
+`--poll` seconds (5).
+
 Your place lasts only while the wait is running: time out, Ctrl-C, or get
 killed and you're out of line (a retry starts at the back). `dibs status`
 shows the line under each resource; `--json` rows gain a `waiting` list.
+
+### Devices that come and go
+
+Instead of writing down every phone, let a helper say which ones are connected
+right now:
+
+```json
+{ "devices": { "devices": "~/.dibs/my_devices.py" } }
+```
+
+A device is added by itself the first time it is seen, under a name made from
+what it calls itself (`Pixel 3` becomes `pixel-3`), and can be claimed right
+away. When it is unplugged it disappears from `dibs status`, unless someone
+holds it or waits for it:
+
+- `claim --wait` keeps its place and gets the device when it is back.
+- Whoever holds it keeps it. A restart looks the same as unplugging.
+- A name that was never seen is an error, so a typo doesn't wait forever.
+
+`dibs` remembers names in `~/.dibs/devices.json`; change one there.
+
+The helper is a Python file that `dibs` loads:
+
+| in the file | what it is |
+|---|---|
+| `look(start)` | `(devices, failed)`. A device is `{"kind": "phone", "id": "<serial>", "there": True}`, plus `what` (shown in `status`) and, if it can't be used, `"there": False` and `why`. `failed` is `{kind: reason}` for kinds it can't see right now. `start` is true when a claim asks for a device: only then start a service it needs |
+| `name(device)` | what to call a device seen for the first time |
+| `listen()` | `(connections, folders)`: open sockets that say something, and folders that change, when a device comes or goes. Put `None` for a connection that can't be made yet |
+| `FORGET` | kinds that never come back once they are gone, like a deleted simulator |
+
+If the helper fails, no device is granted, and claims in line keep their place.
+Every claim asks it, so keep it quick and give whatever it calls a time limit.
 
 ### Pools: claim an amount
 
