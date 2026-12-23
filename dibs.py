@@ -897,8 +897,11 @@ def give_back(pool, cid, force=False, if_older_than=None):
         return 1
     if not later:
         print(f"released {pool}:{c['job']} (was {c['owner']})")
-    for path in got.get("deleted") or []:
+    deleted = got.get("deleted") or []
+    for path in deleted[:3]:
         print(f"  deleted {path}")
+    if len(deleted) > 3:
+        print(f"  … and {len(deleted) - 3} more")
     for path, why in got.get("left") or []:
         print(f"  left {path}: {why}")
     for path, why in later:
