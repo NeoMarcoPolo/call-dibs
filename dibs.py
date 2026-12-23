@@ -569,14 +569,20 @@ def tidy_pool(cfg):
             settle(pool, c)
         elif lapsed(c) and not holds_output(c):
             drop_claim(pool, c)
-        elif lapsed(c) and only(c["hold"], cfg["keep"]) != c["hold"]:
-            c["hold"] = only(c["hold"], cfg["keep"])
+        elif lapsed(c) and kept(c, cfg["keep"]) != c["hold"]:
+            c["hold"] = kept(c, cfg["keep"])
             write_claim(pool, c)
     return pool_claims(pool)
 
 
 def only(amounts, kinds):
     return {k: v for k, v in amounts.items() if k in kinds}
+
+
+def kept(c, keep):
+    """What a claim holds when its job is over: what the output takes, or all that
+    was asked for if nobody could measure it."""
+    return only(c["hold"] if c.get("unsure") else c["used"], keep)
 
 
 def counted_claims(pool, keep):
@@ -587,7 +593,7 @@ def counted_claims(pool, keep):
         if c.get("doing") and not is_doing(pool, c):
             c.update(doing="gone", hold=only(c["hold"], keep))
         elif lapsed(c):
-            c["hold"] = only(c["hold"], keep)
+            c["hold"] = kept(c, keep)
             if not holds_output(c):
                 continue
         out.append(c)
@@ -620,7 +626,7 @@ def wind_down(cfg, c, code, alive=True):
                 f.write(json.dumps(log) + "\n")
         except OSError:
             pass  # say, the disk is full: giving back matters more
-        c["hold"] = only(c["hold"], cfg["keep"])
+        c["hold"] = kept(c, cfg["keep"])
         c["used"] = only(c["used"], cfg["keep"])
         c["last_used"] = time.time()
 
@@ -693,13 +699,11 @@ def already(w, c):
 
 
 def in_all(w, c=None):
-    """What the job may take in all, with the output that is there already. On a claim of its
-    own (`c`) a rebuild asks for no more than that has left, so it never waits for others."""
-    there, all_of_it = already(w, c), {}
-    for k, v in w["want"].items():
-        more = v * REBUILD if there.get(k) else 0
-        all_of_it[k] = max(v, there.get(k, 0) + (min(more, unused(c, k)) if c else more))
-    return all_of_it
+    """What the job may take in all, with the output that is there already. If the owner made
+    that (claim `c`), it was told how much it is, so then the estimate counts as given."""
+    there, more = already(w, c), 0 if c and c["outputs"] else REBUILD
+    return {k: max(v, there[k] + v * more) if there.get(k) else v
+            for k, v in w["want"].items()}
 
 
 class Room:

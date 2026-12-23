@@ -176,19 +176,45 @@ class PoolTest(unittest.TestCase):
         self.assertIn("a: 1 GB mem, 23 GB disk (18 was there) (",
                       self.dibs("status", "mac").stdout)
 
-    def test_rebuild_on_its_own_claim_never_waits_for_room(self):
+    def test_finished_job_holds_only_what_its_output_takes(self):
+        self.state(used={"mem": 1, "disk": 18}, outputs=[self.out], free={"mem": 27, "disk": 50})
+        self.assertEqual(self.dibs("run", "mac:mem=1,disk=30", "--", *OK, owner="a").returncode, 0)
+        self.assertEqual([c["hold"] for c in self.claims()], [{"disk": 18}])
+        self.state(free={"mem": 27, "disk": 32})
+        self.assertEqual(self.left(), {"mem": 21, "disk": 22})
+        self.edit(hold={"disk": 30})  # as versions before this one left it
+        self.assertEqual(self.left()["disk"], 22)
+        self.assertEqual(self.dibs("claim", "mac:disk=22", owner="b").returncode, 0)
+        self.assertEqual({c["owner"]: c["hold"]["disk"] for c in self.claims()},
+                         {"a": 18, "b": 22})
+
+    def test_finished_job_nobody_could_measure_holds_all_it_asked_for(self):
+        self.state(used={"disk": 1}, outputs=[self.out], free={"mem": 27, "disk": 50})
+        p = self.run_job("disk=20", owner="a")
+        self.assertTrue(self.running("a"))
+        self.state(broken="used")
+        p.terminate()
+        p.wait(timeout=15)
+        self.assertEqual([c["hold"] for c in self.claims()], [{"disk": 20}])
+
+    def test_rebuild_on_its_own_claim_needs_only_what_it_adds(self):
         self.state(used={"disk": 18}, outputs=[self.out], free={"mem": 27, "disk": 50})
         self.assertEqual(self.dibs("run", "mac:mem=1,disk=20", "--", *OK, owner="a").returncode, 0)
-        self.state(have={"disk": 18}, had=[self.out], free={"mem": 27, "disk": 12})
-        self.assertEqual(self.left()["disk"], 0)  # others can't have the 2 it may still take
-        for estimate in ("mem=1,disk=20", "mem=2,disk=18", "mem=1,disk=19"):  # it knows better now
+        self.state(have={"disk": 18}, had=[self.out])
+        for estimate, free in (("mem=1,disk=20", 2), ("mem=2,disk=19", 1),
+                               ("mem=1,disk=18", 0), ("mem=1,disk=17", 0)):
             with self.subTest(estimate=estimate):
+                self.state(free={"mem": 27, "disk": 10 + free})
                 r = self.dibs("run", f"mac:{estimate}", "--", *OK, owner="a")
                 self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertEqual(len(self.claims()), 1)
-                self.assertEqual(self.left()["disk"], 0)
-        self.assertEqual(self.dibs("run", "mac:disk=21", "--", *OK, owner="a").returncode, 2)
+                self.assertEqual([c["hold"] for c in self.claims()], [{"disk": 18}])
+        r = self.dibs("run", "mac:disk=20", "--", *OK, owner="a")
+        self.assertIn("(needs 2, 0 left; 18 is there already)", r.stderr)
+        self.state(free={"mem": 27, "disk": 12})
         self.assertEqual(self.dibs("run", "mac:disk=19", "--", *OK, owner="b").returncode, 2)
+        self.run_job("disk=20", owner="a")
+        self.assertTrue(self.running("a"))
+        self.assertEqual(self.left()["disk"], 0)
 
     def test_a_job_with_other_output_gets_no_room_from_a_finished_one(self):
         other = str(self.dir.resolve() / "other")
@@ -199,7 +225,7 @@ class PoolTest(unittest.TestCase):
                                 (18, [self.out, "/"], 5)):  # and into one of someone else's
             with self.subTest(more=more):
                 self.state(have={"disk": have}, had=had,
-                           free={"mem": 27, "disk": 12 + more - 1})
+                           free={"mem": 27, "disk": 10 + more - 1})
                 r = self.dibs("run", "mac:disk=20", "--", *OK, owner="a")
                 self.assertIn(f"(needs {more}, {more - 1} left", r.stderr)
 
@@ -219,13 +245,6 @@ class PoolTest(unittest.TestCase):
                 self.state(free={"mem": 27, "disk": 30})
                 r = self.dibs("run", "mac:disk=20", "--", *OK, owner="a")
                 self.assertEqual((r.returncode, self.claims()), (0, []))
-
-    def test_rebuild_that_names_no_disk_keeps_the_disk_it_has(self):
-        self.state(used={"disk": 18}, outputs=[self.out], free={"mem": 27, "disk": 50})
-        self.assertEqual(self.dibs("run", "mac:disk=20", "--", *OK, owner="a").returncode, 0)
-        self.state(have={"disk": 18}, had=[self.out], free={"mem": 27, "disk": 12})
-        self.assertEqual(self.dibs("run", "mac:mem=1", "--", *OK, owner="a").returncode, 0)
-        self.assertEqual(self.left()["disk"], 0)
 
     def test_the_same_amounts_find_the_claim_however_they_are_written(self):
         self.assertEqual(self.dibs("claim", "mac:mem=4,disk=20", owner="a").returncode, 0)
@@ -388,7 +407,7 @@ with d.ledger_lock(): time.sleep(11)"""], env=self.env("z"))
             self.assertEqual(r.returncode, code)
             c, = self.claims()
             self.assertEqual((c["hold"], c["doing"], c["outputs"]),
-                             ({"disk": 5}, None, [self.out]))
+                             ({"disk": 2}, None, [self.out]))
             self.assertIn("dibs release mac", r.stderr)
         self.assertEqual(len(self.calls("stop")), 2)
 

@@ -156,11 +156,11 @@ pass if it needs none of that.
 
 `dibs run` also asks the helper what earlier runs of the same command left on
 disk. The job writes over that, so it only claims the rest of the estimate, and
-at least a quarter of it. `dibs claim` has no command to look at and claims it
-all.
+at least a quarter of it if that output isn't on a claim of its owner's.
+`dibs claim` has no command to look at and claims it all.
 
 While `dibs run` runs, it measures the job. When the job ends, it gives back
-everything except the kinds in `keep`, which its output still takes, until you
+everything except what its output really takes of the kinds in `keep`, until you
 release the claim. If the job or the machine dies, its share comes back by
 itself. A claim that nothing runs on lapses after 15 minutes, and output
 nobody used for `forget_after_hours` (24) is cleaned when someone waits for
