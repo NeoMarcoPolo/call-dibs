@@ -131,17 +131,22 @@ memory and disk, a GPU's memory. Define those as a pool:
     "helper": "~/.dibs/mac-room.py",
     "unit": "GB",
     "reserve": {"mem": 6, "disk": 10},
-    "keep": ["disk"],
-    "jobs": {"android": {"mem": 14, "disk": 5}}
+    "keep": ["disk"]
   }
 }
 ```
 
 ```sh
-dibs run --wait mac:android -- ./gradlew assembleDebug   # a job from the list
-dibs claim --wait phone-a mac:mem=4,disk=2               # or amounts, with a device
-dibs release mac                                         # done with the output: delete it
+dibs run --wait mac:mem=14,disk=4 -- ./gradlew assembleDebug
+dibs claim --wait phone-a mac:mem=4,disk=2   # together with a device
+dibs past mac                                # what finished jobs really used
+dibs release mac                             # done with the output: delete it
 ```
+
+The only number you set is `reserve`, what must always stay free. How much a job
+needs is up to whoever starts it: give your best estimate of the most it will
+use. When it ends, `dibs` says what it really used, and `dibs past mac [words]`
+lists the last ones, so the next estimate is better.
 
 What is left is what is free right now, minus `reserve`, minus what earlier
 claims asked for but don't use yet. Checking and claiming happen under one
@@ -150,17 +155,16 @@ The oldest waiter has first call on whatever it is short of; a smaller job may
 pass if it needs none of that.
 
 `dibs run` also asks the helper what earlier runs of the same command left on
-disk. The job writes over that, so it only claims the rest of its size, and at
-least a quarter of it. `dibs claim` has no command to look at and claims the
-full size.
+disk. The job writes over that, so it only claims the rest of the estimate, and
+at least a quarter of it. `dibs claim` has no command to look at and claims it
+all.
 
 While `dibs run` runs, it measures the job. When the job ends, it gives back
 everything except the kinds in `keep`, which its output still takes, until you
 release the claim. If the job or the machine dies, its share comes back by
 itself. A claim that nothing runs on lapses after 15 minutes, and output
 nobody used for `forget_after_hours` (24) is cleaned when someone waits for
-that room. Real peaks are logged in `~/.dibs/pools/<pool>.log.jsonl`, so you
-can correct the job sizes.
+that room.
 
 The helper is a program you write; it knows the machine, `dibs` doesn't. It
 gets the claim as JSON on stdin and answers in JSON:
@@ -169,7 +173,7 @@ gets the claim as JSON on stdin and answers in JSON:
 |---|---|
 | `free` | `{"mem": 19.3, "disk": 27.0}`: free right now |
 | `env` | environment variables for the job |
-| `have` | optional: `{"have": {"disk": 11.3}, "had": ["/…/build"]}`, the old output the command in `argv` (run in `cwd`) will write over. Leave it out and every job claims its full size. `had` comes back in later calls: count it in `used`, never delete it in `clean` |
+| `have` | optional: `{"have": {"disk": 11.3}, "had": ["/…/build"]}`, the old output the command in `argv` (run in `cwd`) will write over. Leave it out and every job claims its whole estimate. `had` comes back in later calls: count it in `used`, never delete it in `clean` |
 | `used` | `{"used": {"mem": 9.1, "disk": 3.2}, "outputs": ["/…/build"]}`; add `roots` for the folders it works in; `seen`, if you add it, comes back next time. In the last call `final` is true, `ended` says when the job ended and `shared` lists other claims' output |
 | `stop` | `{}` after stopping helpers the job left behind |
 | `clean` | `{"deleted": ["/…"], "left": [["/…", "why"]]}`; `shared` lists output other claims still use. Put what is in use right now in `later`, like `left`: the claim stays so it can be released again |

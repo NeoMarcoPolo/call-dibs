@@ -42,6 +42,7 @@ print(json.dumps({"free": state["free"], "env": {"JOB_ENV": claim.get("id")},
 '''
 SLEEP = [sys.executable, "-c", "import time; time.sleep(30)"]
 OK = [sys.executable, "-c", "pass"]
+JOBS = {"big": "mem=14,disk=5", "small": "mem=5", "out": "mem=1,disk=20"}  # GB
 
 
 class PoolTest(unittest.TestCase):
@@ -60,9 +61,7 @@ class PoolTest(unittest.TestCase):
     def pool(self, **over):
         cfg = {"description": "this machine", "helper": str(self.dir / "helper.py"),
                "unit": "GB", "reserve": {"mem": 0, "disk": 0}, "keep": ["disk"],
-               "forget_after_hours": 24, "measure_every": 0.3, "helper_timeout": 20,
-               "jobs": {"big": {"mem": 14, "disk": 5}, "small": {"mem": 5},
-                        "out": {"mem": 1, "disk": 20}}}
+               "forget_after_hours": 24, "measure_every": 0.3, "helper_timeout": 20}
         (self.dir / "resources.json").write_text(json.dumps(
             {"gpu": "RTX 4090", "phone": "test phone", "mac": {**cfg, **over}}))
 
@@ -98,7 +97,7 @@ class PoolTest(unittest.TestCase):
         return row["left"]
 
     def run_job(self, job, *cmd, owner, args=()):
-        p = self.spawn("run", "--wait", "--poll", "1", *args, f"mac:{job}", "--",
+        p = self.spawn("run", "--wait", "--poll", "1", *args, f"mac:{JOBS.get(job, job)}", "--",
                        *(cmd or SLEEP), owner=owner)
         self.addCleanup(lambda: p.poll() is None and (p.terminate(), p.wait(timeout=15)))
         return p
@@ -111,7 +110,7 @@ class PoolTest(unittest.TestCase):
 
     def test_claims_never_add_up_to_more_than_is_left(self):
         with ThreadPoolExecutor(50) as ex:  # 27 free - 6 kept back = 21, so 4 of 5 GB
-            rcs = list(ex.map(lambda i: self.dibs("claim", "mac:small", owner=f"o{i}").returncode,
+            rcs = list(ex.map(lambda i: self.dibs("claim", "mac:mem=5", owner=f"o{i}").returncode,
                               range(50)))
         self.assertEqual(sorted(rcs), [0] * 4 + [2] * 46)
         self.assertEqual(self.left()["mem"], 1)
@@ -137,7 +136,7 @@ class PoolTest(unittest.TestCase):
 
     def test_busy_says_what_is_short(self):
         self.state(free={"mem": 15, "disk": 40})
-        r = self.dibs("claim", "mac:big", owner="a")
+        r = self.dibs("claim", "mac:mem=14,disk=5", owner="a")
         self.assertEqual(r.returncode, 2)
         self.assertIn("5 GB mem short (needs 14, 9 left)", r.stderr)
 
@@ -157,7 +156,7 @@ class PoolTest(unittest.TestCase):
             with self.subTest(there=there):
                 self.state(have={"disk": there}, had=[self.out], used={"disk": there},
                            free={"mem": 27, "disk": 10 + still - 1})
-                r = self.dibs("run", "mac:out", "--", *OK, owner="a")
+                r = self.dibs("run", "mac:mem=1,disk=20", "--", *OK, owner="a")
                 self.assertEqual(r.returncode, 2)
                 self.assertIn(f"1 GB disk short (needs {still}, {still - 1} left; "
                               f"{there} is there already)", r.stderr)
@@ -170,12 +169,69 @@ class PoolTest(unittest.TestCase):
 
     def test_run_on_a_claim_that_is_there_never_waits_for_a_quarter_more(self):
         self.state(have={"disk": 18}, had=[self.out], free={"mem": 27, "disk": 30})
-        self.assertEqual(self.dibs("claim", "mac:out", owner="a").returncode, 0)
+        self.assertEqual(self.dibs("claim", "mac:mem=1,disk=20", owner="a").returncode, 0)
         self.run_job("out", owner="a")
         self.assertTrue(self.running("a"))
         self.assertEqual(self.left()["disk"], 30 - 10 - 5)  # and gives the rest back
-        self.assertIn("a: out, 1 GB mem, 23 GB disk (18 was there) (",
+        self.assertIn("a: 1 GB mem, 23 GB disk (18 was there) (",
                       self.dibs("status", "mac").stdout)
+
+    def test_rebuild_on_its_own_claim_never_waits_for_room(self):
+        self.state(used={"disk": 18}, outputs=[self.out], free={"mem": 27, "disk": 50})
+        self.assertEqual(self.dibs("run", "mac:mem=1,disk=20", "--", *OK, owner="a").returncode, 0)
+        self.state(have={"disk": 18}, had=[self.out], free={"mem": 27, "disk": 12})
+        self.assertEqual(self.left()["disk"], 0)  # others can't have the 2 it may still take
+        for estimate in ("mem=1,disk=20", "mem=2,disk=18", "mem=1,disk=19"):  # it knows better now
+            with self.subTest(estimate=estimate):
+                r = self.dibs("run", f"mac:{estimate}", "--", *OK, owner="a")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(len(self.claims()), 1)
+                self.assertEqual(self.left()["disk"], 0)
+        self.assertEqual(self.dibs("run", "mac:disk=21", "--", *OK, owner="a").returncode, 2)
+        self.assertEqual(self.dibs("run", "mac:disk=19", "--", *OK, owner="b").returncode, 2)
+
+    def test_a_job_with_other_output_gets_no_room_from_a_finished_one(self):
+        other = str(self.dir.resolve() / "other")
+        os.mkdir(other)
+        self.state(used={"disk": 18}, outputs=[self.out, other], free={"mem": 27, "disk": 50})
+        self.assertEqual(self.dibs("run", "mac:disk=20", "--", *OK, owner="a").returncode, 0)
+        for have, had, more in ((1, [self.out], 19),  # writes over one of the two folders
+                                (18, [self.out, "/"], 5)):  # and into one of someone else's
+            with self.subTest(more=more):
+                self.state(have={"disk": have}, had=had,
+                           free={"mem": 27, "disk": 12 + more - 1})
+                r = self.dibs("run", "mac:disk=20", "--", *OK, owner="a")
+                self.assertIn(f"(needs {more}, {more - 1} left", r.stderr)
+
+    def test_rebuild_after_the_output_was_deleted_needs_its_room_again(self):
+        for claim_first, more in ((False, 20), (True, 18)):  # it has 2 of the 20 left
+            with self.subTest(claim_first=claim_first):
+                os.makedirs(self.out, exist_ok=True)
+                self.state(used={"disk": 18}, outputs=[self.out], free={"mem": 27, "disk": 50})
+                r = self.dibs("run", "mac:disk=20", "--", *OK, owner="a")
+                self.assertEqual(r.returncode, 0)
+                if claim_first:
+                    self.assertEqual(self.dibs("claim", "mac:disk=20", owner="a").returncode, 0)
+                os.rmdir(self.out)
+                self.state(used={"disk": 0}, outputs=[], free={"mem": 27, "disk": 29})
+                r = self.dibs("run", "mac:disk=20", "--", *OK, owner="a")
+                self.assertIn(f"(needs {more}, {more - 1} left)", r.stderr)
+                self.state(free={"mem": 27, "disk": 30})
+                r = self.dibs("run", "mac:disk=20", "--", *OK, owner="a")
+                self.assertEqual((r.returncode, self.claims()), (0, []))
+
+    def test_rebuild_that_names_no_disk_keeps_the_disk_it_has(self):
+        self.state(used={"disk": 18}, outputs=[self.out], free={"mem": 27, "disk": 50})
+        self.assertEqual(self.dibs("run", "mac:disk=20", "--", *OK, owner="a").returncode, 0)
+        self.state(have={"disk": 18}, had=[self.out], free={"mem": 27, "disk": 12})
+        self.assertEqual(self.dibs("run", "mac:mem=1", "--", *OK, owner="a").returncode, 0)
+        self.assertEqual(self.left()["disk"], 0)
+
+    def test_the_same_amounts_find_the_claim_however_they_are_written(self):
+        self.assertEqual(self.dibs("claim", "mac:mem=4,disk=20", owner="a").returncode, 0)
+        r = self.dibs("run", "mac:disk=20.0,mem=4", "--", *OK, owner="a")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.claims(), [])
 
     def test_rebuild_that_cleans_first_keeps_its_room(self):
         self.pool(reserve={"mem": 6, "disk": 10}, measure_every=0.3)
@@ -201,7 +257,7 @@ class PoolTest(unittest.TestCase):
     def test_output_deleted_right_before_the_claim_no_longer_counts(self):
         self.state(have={"disk": 18}, had=[self.out], free={"mem": 27, "disk": 18},
                    vanish="free")  # after dibs looked for it, before it claims
-        r = self.dibs("run", "mac:out", "--", *OK, owner="a")
+        r = self.dibs("run", "mac:mem=1,disk=20", "--", *OK, owner="a")
         self.assertEqual(r.returncode, 2)
         self.assertIn("(needs 20, 8 left)", r.stderr)
 
@@ -209,12 +265,13 @@ class PoolTest(unittest.TestCase):
         for had in ([], [str(self.dir / "nowhere")], [5], None):
             with self.subTest(had=had):
                 self.state(have={"disk": 18}, had=had, free={"mem": 27, "disk": 18})
-                r = self.dibs("run", "mac:out", "--", *OK, owner="a")
+                r = self.dibs("run", "mac:mem=1,disk=20", "--", *OK, owner="a")
                 self.assertIn("(needs 20, 8 left)", r.stderr)
 
     def test_waiter_ahead_counts_what_it_has(self):
         self.state(have={"disk": 18}, had=[self.out], free={"mem": 27, "disk": 14})
-        p = self.spawn("run", "--wait", "--poll", "30", "mac:out", "--", *SLEEP, owner="a")
+        p = self.spawn("run", "--wait", "--poll", "30", f"mac:{JOBS['out']}", "--", *SLEEP,
+                       owner="a")
         self.assertTrue(self.wait_for(self.tickets))
         self.addCleanup(lambda: p.poll() is None and (p.terminate(), p.wait(timeout=15)))
         self.state(free={"mem": 27, "disk": 17})  # 7 left: a can go with its 5, so 2 for others
@@ -223,40 +280,40 @@ class PoolTest(unittest.TestCase):
 
     def test_full_size_without_a_command_or_an_answer(self):
         self.state(have={"disk": 18}, had=[self.out], free={"mem": 27, "disk": 29})
-        r = self.dibs("claim", "mac:out", owner="a")
+        r = self.dibs("claim", "mac:mem=1,disk=20", owner="a")
         self.assertIn("(needs 20, 19 left)", r.stderr)
-        self.assertEqual(self.dibs("run", "mac:small", "--", *OK, owner="a").returncode, 0)
+        self.assertEqual(self.dibs("run", "mac:mem=5", "--", *OK, owner="a").returncode, 0)
         self.assertEqual(self.calls("have"), [])  # nothing to look for: no command, or no disk
         self.state(broken="have")
-        r = self.dibs("run", "mac:out", "--", *OK, owner="a")
+        r = self.dibs("run", "mac:mem=1,disk=20", "--", *OK, owner="a")
         self.assertIn("(needs 20, 19 left)", r.stderr)
         self.assertEqual(len(self.calls("have")), 1)
 
     # --- the line
 
     def test_freeing_space_by_hand_moves_the_line(self):
-        self.dibs("claim", "mac:small", owner="x")
+        self.dibs("claim", "mac:mem=5", owner="x")
         self.state(free={"mem": 15, "disk": 40})
-        w = self.waiter("mac:big", owner="a")
+        w = self.waiter("mac:mem=14,disk=5", owner="a")
         self.assertTrue(self.wait_for(lambda: len(self.tickets()) == 1))
         self.state(free={"mem": 30, "disk": 40})
         self.assertEqual(w.wait(timeout=10), 0)
 
     def test_device_and_pool_are_both_or_neither(self):
         self.state(free={"mem": 7, "disk": 40})
-        self.waiter("gpu", "mac:big", owner="a")
+        self.waiter("gpu", "mac:mem=14,disk=5", owner="a")
         self.assertTrue(self.wait_for(lambda: len(self.tickets()) == 1))
         self.assertEqual((self.holders(), self.claims()), ({}, []))
         self.assertEqual(self.dibs("claim", "gpu", owner="b").returncode, 0)
 
     def test_pool_is_not_claimed_when_the_device_is_taken(self):
         self.dibs("claim", "gpu", owner="b")
-        self.assertEqual(self.dibs("claim", "gpu", "mac:big", owner="a").returncode, 2)
+        self.assertEqual(self.dibs("claim", "gpu", "mac:mem=14,disk=5", owner="a").returncode, 2)
         self.assertEqual(self.claims(), [])
 
     def test_waiter_that_fits_is_next_for_its_device(self):
         self.dibs("claim", "gpu", owner="x")
-        self.spawn("claim", "gpu", "mac:big", "--wait", "--poll", "60", owner="a")
+        self.spawn("claim", "gpu", "mac:mem=14,disk=5", "--wait", "--poll", "60", owner="a")
         self.assertTrue(self.wait_for(lambda: len(self.tickets()) == 1))
         self.dibs("release", "gpu", owner="x")
         r = self.dibs("claim", "gpu", owner="b")
@@ -264,38 +321,38 @@ class PoolTest(unittest.TestCase):
         self.assertIn("next in line is a", r.stderr)
 
     def test_front_of_the_line_has_first_call_on_what_it_is_short_of(self):
-        self.dibs("claim", "mac:big", owner="x")  # leaves 7 mem
-        self.waiter("mac:big", owner="a")
+        self.dibs("claim", "mac:mem=14,disk=5", owner="x")  # leaves 7 mem
+        self.waiter("mac:mem=14,disk=5", owner="a")
         self.assertTrue(self.wait_for(lambda: len(self.tickets()) == 1))
-        r = self.dibs("claim", "mac:small", owner="b")
+        r = self.dibs("claim", "mac:mem=5", owner="b")
         self.assertEqual(r.returncode, 2)
         self.assertIn("mem goes first to a", r.stderr)
 
     def test_job_that_needs_none_of_it_can_pass(self):
         self.dibs("claim", "mac:disk=25", owner="x")  # leaves 5 disk
-        self.waiter("mac:out", owner="a")
+        self.waiter("mac:mem=1,disk=20", owner="a")
         self.assertTrue(self.wait_for(lambda: len(self.tickets()) == 1))
-        self.assertEqual(self.dibs("claim", "mac:small", owner="b").returncode, 0)
+        self.assertEqual(self.dibs("claim", "mac:mem=5", owner="b").returncode, 0)
 
     def test_waiter_behind_someone_with_first_call_reserves_no_device(self):
-        self.dibs("claim", "mac:big", owner="x")
-        self.waiter("mac:big", owner="a")
+        self.dibs("claim", "mac:mem=14,disk=5", owner="x")
+        self.waiter("mac:mem=14,disk=5", owner="a")
         self.assertTrue(self.wait_for(lambda: len(self.tickets()) == 1))
-        self.waiter("gpu", "mac:small", owner="b")  # fits, but mem goes first to a
+        self.waiter("gpu", "mac:mem=5", owner="b")  # fits, but mem goes first to a
         self.assertTrue(self.wait_for(lambda: len(self.tickets()) == 2))
         self.assertEqual(self.dibs("claim", "gpu", owner="c").returncode, 0)
 
     def test_second_in_line_reserves_nothing_either(self):
         self.dibs("claim", "mac:mem=14,disk=25", owner="x")  # leaves 7 mem, 5 disk
-        self.waiter("mac:big", owner="a")  # short of mem
+        self.waiter("mac:mem=14,disk=5", owner="a")  # short of mem
         self.assertTrue(self.wait_for(lambda: len(self.tickets()) == 1))
-        self.waiter("mac:out", owner="b")  # needs mem too, and short of disk
+        self.waiter("mac:mem=1,disk=20", owner="b")  # needs mem too, and short of disk
         self.assertTrue(self.wait_for(lambda: len(self.tickets()) == 2))
         self.assertEqual(self.dibs("claim", "mac:disk=2", owner="c").returncode, 0)
 
     def test_place_in_line_survives_a_slow_ledger(self):
-        self.dibs("claim", "mac:big", owner="x")
-        self.waiter("mac:big", owner="a")
+        self.dibs("claim", "mac:mem=14,disk=5", owner="x")
+        self.waiter("mac:mem=14,disk=5", owner="a")
         self.assertTrue(self.wait_for(lambda: len(self.tickets()) == 1))
         ticket, = self.tickets()
         hold = subprocess.Popen([sys.executable, "-c", f"""
@@ -310,23 +367,23 @@ with d.ledger_lock(): time.sleep(11)"""], env=self.env("z"))
     def test_waiter_nobody_can_make_room_for_does_not_stop_the_line(self):
         self.waiter("mac:mem=40", owner="a")  # more than all claims could give back
         self.assertTrue(self.wait_for(lambda: len(self.tickets()) == 1))
-        self.assertEqual(self.dibs("claim", "mac:small", owner="b").returncode, 0)
+        self.assertEqual(self.dibs("claim", "mac:mem=5", owner="b").returncode, 0)
 
     def test_holder_can_rebuild_behind_a_job_that_waits_for_disk(self):
         self.state(outputs=[self.out], used={"mem": 0, "disk": 20},
                    free={"mem": 27, "disk": 32})
-        self.assertEqual(self.dibs("run", "mac:out", "--", *OK, owner="a").returncode, 0)
+        self.assertEqual(self.dibs("run", "mac:mem=1,disk=20", "--", *OK, owner="a").returncode, 0)
         self.state(free={"mem": 27, "disk": 12})
         self.waiter("mac:mem=20,disk=20", owner="b")
         self.assertTrue(self.wait_for(lambda: len(self.tickets()) == 1))
-        self.assertEqual(self.dibs("run", "mac:out", "--", *OK, owner="a").returncode, 0)
+        self.assertEqual(self.dibs("run", "mac:mem=1,disk=20", "--", *OK, owner="a").returncode, 0)
 
     # --- running
 
     def test_run_gives_back_memory_and_keeps_disk(self):
         self.state(outputs=[self.out], used={"mem": 3, "disk": 2})
         for code in (0, 7):
-            r = self.dibs("run", "mac:big", "--", sys.executable, "-c",
+            r = self.dibs("run", "mac:mem=14,disk=5", "--", sys.executable, "-c",
                           f"import sys; sys.exit({code})", owner="a")
             self.assertEqual(r.returncode, code)
             c, = self.claims()
@@ -336,11 +393,11 @@ with d.ledger_lock(): time.sleep(11)"""], env=self.env("z"))
         self.assertEqual(len(self.calls("stop")), 2)
 
     def test_run_that_leaves_nothing_leaves_no_claim(self):
-        self.assertEqual(self.dibs("run", "mac:big", "--", *OK, owner="a").returncode, 0)
+        self.assertEqual(self.dibs("run", "mac:mem=14,disk=5", "--", *OK, owner="a").returncode, 0)
         self.assertEqual(self.claims(), [])
 
     def test_run_passes_the_helpers_environment(self):
-        r = self.dibs("run", "mac:small", "--", sys.executable, "-c",
+        r = self.dibs("run", "mac:mem=5", "--", sys.executable, "-c",
                       "import os; print(os.environ['JOB_ENV'])", owner="a")
         self.assertEqual(len(r.stdout.strip()), 8)
 
@@ -362,12 +419,12 @@ with d.ledger_lock(): time.sleep(11)"""], env=self.env("z"))
         self.assertTrue(self.wait_for(lambda: pidfile.exists() and pidfile.read_text()))
         p.kill()
         p.wait(timeout=10)
-        self.assertEqual(self.dibs("claim", "mac:big", owner="b").returncode, 2)
+        self.assertEqual(self.dibs("claim", "mac:mem=14,disk=5", owner="b").returncode, 2)
         os.kill(int(pidfile.read_text()), signal.SIGKILL)
         self.assertTrue(self.wait_for(lambda: "died" in self.dibs("status", "mac").stdout))
         self.assertEqual(self.left()["mem"], 21)
         self.assertTrue(self.wait_for(
-            lambda: self.dibs("claim", "mac:big", owner="b").returncode == 0))
+            lambda: self.dibs("claim", "mac:mem=14,disk=5", owner="b").returncode == 0))
         self.assertEqual({c["owner"] for c in self.claims()}, {"b"})
         self.assertEqual(len(self.calls("stop")), 1)
         final = [r for r in self.calls("used") if r[3]]
@@ -394,7 +451,7 @@ def popen(argv, *a, **kw):
         os.kill(os.getpid(), {int(sig)})
     return p
 subprocess.Popen = popen
-sys.argv = ["dibs", "run", "mac:small", "--", "sleep", "40"]
+sys.argv = ["dibs", "run", "mac:mem=5", "--", "sleep", "40"]
 d.main()"""
             r = subprocess.run([sys.executable, "-c", driver], env=self.env("a"), timeout=60,
                                capture_output=True, encoding="utf-8")
@@ -406,8 +463,8 @@ d.main()"""
             self.assertEqual((alive, r.returncode, self.claims()), (False, rc, []), r.stderr)
 
     def test_claim_then_run_uses_the_same_claim(self):
-        self.assertEqual(self.dibs("claim", "gpu", "mac:big", owner="a").returncode, 0)
-        r = self.dibs("run", "mac:big", "--", *OK, owner="a")
+        self.assertEqual(self.dibs("claim", "gpu", "mac:mem=14,disk=5", owner="a").returncode, 0)
+        r = self.dibs("run", "mac:mem=14,disk=5", "--", *OK, owner="a")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.holders(), {"gpu": "a"})
 
@@ -415,22 +472,22 @@ d.main()"""
         self.pool()
         self.run_job("small", owner="a")
         self.assertTrue(self.running("a"))
-        self.dibs("run", "mac:small", "--", *OK, owner="a")
+        self.dibs("run", "mac:mem=5", "--", *OK, owner="a")
         self.assertEqual(len(self.claims()), 1)
 
     def test_nested_run_does_not_claim_twice(self):
-        r = self.dibs("run", "mac:big", "--", sys.executable, DIBS, "run", "mac:big", "--",
-                      *OK, owner="a")
+        r = self.dibs("run", "mac:mem=14,disk=5", "--", sys.executable, DIBS, "run",
+                      "mac:mem=14,disk=5", "--", *OK, owner="a")
         self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_nested_run_that_needs_more_must_claim(self):
-        r = self.dibs("run", "mac:mem=10", "--", sys.executable, DIBS, "run", "mac:big", "--",
-                      *OK, owner="a")
+        r = self.dibs("run", "mac:mem=10", "--", sys.executable, DIBS, "run",
+                      "mac:mem=14,disk=5", "--", *OK, owner="a")
         self.assertEqual(r.returncode, 2)
         self.assertIn("3 GB mem short (needs 14, 11 left)", r.stderr)
 
     def test_broken_settings_do_not_stop_a_running_job(self):
-        r = self.dibs("run", "mac:small", "--", sys.executable, "-c", "import time; time.sleep(1);"
+        r = self.dibs("run", "mac:mem=5", "--", sys.executable, "-c", "import time; time.sleep(1);"
                       f"open({str(self.dir / 'resources.json')!r}, 'w').write('oops');"
                       "time.sleep(2.5); print('done')", owner="a")
         self.assertEqual((r.returncode, r.stdout.strip()), (0, "done"), r.stderr)
@@ -438,30 +495,30 @@ d.main()"""
         self.assertEqual(self.claims(), [])
 
     def test_unused_claim_lapses(self):
-        self.dibs("claim", "mac:big", owner="a")
+        self.dibs("claim", "mac:mem=14,disk=5", owner="a")
         self.edit(t=time.time() - 16 * 60)
-        self.assertEqual(self.dibs("claim", "mac:big", owner="b").returncode, 0)
+        self.assertEqual(self.dibs("claim", "mac:mem=14,disk=5", owner="b").returncode, 0)
         self.assertEqual({c["owner"] for c in self.claims()}, {"b"})
 
     def test_command_may_have_its_own_double_dash(self):
         show = [sys.executable, "-c", "import sys; print(sys.argv[1:])", "x", "--", "-y"]
-        for name in ("mac:small", "gpu"):
+        for name in ("mac:mem=5", "gpu"):
             r = self.dibs("run", "--note", "n", name, "--", *show, owner="a")
             self.assertIn("['x', '--', '-y']", r.stdout, r.stderr)
 
     def test_renewed_claim_that_nothing_runs_on_gives_its_memory_back(self):
         self.kept()
-        self.assertEqual(self.dibs("claim", "mac:out", owner="a").returncode, 0)
+        self.assertEqual(self.dibs("claim", "mac:mem=1,disk=20", owner="a").returncode, 0)
         self.assertEqual(self.claims()[0]["hold"], {"mem": 1, "disk": 20})
         old = time.time() - 16 * 60
         self.edit(t=old, last_used=old - 60)
         self.assertEqual(self.left()["mem"], 21)
-        self.dibs("claim", "gpu", "mac:small", owner="b")
+        self.dibs("claim", "gpu", "mac:mem=5", owner="b")
         self.assertEqual([c["hold"] for c in self.claims() if c["owner"] == "a"], [{"disk": 20}])
 
     def test_renewed_claim_stays_when_its_old_output_is_removed(self):
         self.kept()
-        self.assertEqual(self.dibs("claim", "mac:out", owner="a").returncode, 0)
+        self.assertEqual(self.dibs("claim", "mac:mem=1,disk=20", owner="a").returncode, 0)
         os.rmdir(self.out)
         self.dibs("claim", "mac:mem=1", owner="b")
         self.assertEqual({c["owner"] for c in self.claims()}, {"a", "b"})
@@ -483,7 +540,8 @@ d.main()"""
 
     def kept(self, owner="a", **state):
         self.state(outputs=[self.out], used={"mem": 1, "disk": 20}, **state)
-        self.assertEqual(self.dibs("run", "mac:out", "--", *OK, owner=owner).returncode, 0)
+        r = self.dibs("run", "mac:mem=1,disk=20", "--", *OK, owner=owner)
+        self.assertEqual(r.returncode, 0)
 
     def test_release_cleans(self):
         self.kept()
@@ -526,7 +584,7 @@ d.main()"""
 
     def test_output_nobody_could_look_for_is_not_lost(self):
         self.state(broken="used", outputs=[self.out])
-        self.assertEqual(self.dibs("run", "mac:out", "--", *OK, owner="a").returncode, 0)
+        self.assertEqual(self.dibs("run", "mac:mem=1,disk=20", "--", *OK, owner="a").returncode, 0)
         self.assertEqual(self.claims()[0]["hold"], {"disk": 20})
         self.assertEqual(self.dibs("release", "mac", owner="a").returncode, 1)
         self.assertEqual(len(self.claims()), 1)
@@ -559,7 +617,7 @@ d.main()"""
         self.kept()
         os.rmdir(self.out)
         self.assertEqual(self.left()["disk"], 30)
-        self.dibs("claim", "mac:small", owner="b")
+        self.dibs("claim", "mac:mem=5", owner="b")
         self.assertEqual({c["owner"] for c in self.claims()}, {"b"})
 
     def test_release_waits_for_a_job_in_the_same_checkout(self):
@@ -568,7 +626,7 @@ d.main()"""
         self.assertTrue(self.wait_for(lambda: any(c["doing"] for c in self.claims())))
         r = self.dibs("release", "mac", owner="a")
         self.assertEqual(r.returncode, 3)
-        self.assertIn("b is running small in the same checkout", r.stderr)
+        self.assertIn("b is running in the same checkout", r.stderr)
         self.assertEqual(self.calls("clean"), [])
 
     def test_no_job_starts_in_a_checkout_that_is_being_cleaned(self):
@@ -576,7 +634,7 @@ d.main()"""
         self.state(hang="clean")
         cleaner = self.spawn("release", "mac", owner="a")
         self.assertTrue(self.wait_for(lambda: self.calls("clean")))
-        r = self.dibs("claim", "mac:small", owner="b")
+        r = self.dibs("claim", "mac:mem=5", owner="b")
         self.assertEqual(r.returncode, 2)
         self.assertIn("being deleted", r.stderr)
         r = self.dibs("release", f"mac:{self.claims()[0]['id']}", "--force", owner="b")
@@ -587,14 +645,14 @@ d.main()"""
         self.kept(free={"mem": 27, "disk": 32})
         self.state(free={"mem": 27, "disk": 12})
         self.edit(last_used=time.time() - 25 * 3600, t=time.time() - 25 * 3600)
-        self.assertEqual(self.dibs("claim", "mac:out", owner="a").returncode, 0)
-        self.waiter("mac:out", owner="b")
+        self.assertEqual(self.dibs("claim", "mac:mem=1,disk=20", owner="a").returncode, 0)
+        self.waiter("mac:mem=1,disk=20", owner="b")
         self.assertTrue(self.wait_for(lambda: len(self.tickets()) == 1))
         time.sleep(2)
         self.assertEqual(self.calls("clean"), [])
 
     def test_group_release_covers_both(self):
-        self.dibs("claim", "gpu", "mac:big", "--as", "trip", owner="a")
+        self.dibs("claim", "gpu", "mac:mem=14,disk=5", "--as", "trip", owner="a")
         self.assertEqual(self.dibs("release", "trip", owner="a").returncode, 0)
         self.assertEqual((self.holders(), self.claims()), ({}, []))
 
@@ -602,7 +660,7 @@ d.main()"""
         self.kept(free={"mem": 27, "disk": 32}, cleaned=20)
         self.state(free={"mem": 27, "disk": 12})
         self.edit(last_used=time.time() - 23 * 3600, t=time.time() - 23 * 3600)
-        w = self.waiter("mac:out", owner="b")
+        w = self.waiter("mac:mem=1,disk=20", owner="b")
         self.assertTrue(self.wait_for(lambda: len(self.tickets()) == 1))
         time.sleep(1.5)
         self.assertEqual(self.calls("clean"), [])  # not a day old yet
@@ -615,7 +673,7 @@ d.main()"""
     def test_needs_a_stable_owner(self):
         env = self.env("x")
         del env["DIBS_OWNER"]
-        r = subprocess.run([sys.executable, DIBS, "claim", "mac:big"], env=env,
+        r = subprocess.run([sys.executable, DIBS, "claim", "mac:mem=14,disk=5"], env=env,
                            capture_output=True, encoding="utf-8", timeout=60)
         self.assertEqual(r.returncode, 1)
         self.assertIn("DIBS_OWNER", r.stderr)
@@ -627,24 +685,23 @@ d.main()"""
             r = self.dibs("claim", bad, owner="a")
             self.assertEqual(r.returncode, 1, bad)
             self.assertNotIn("Traceback", r.stderr)
-        self.assertIn("mac:big", self.dibs("claim", "mac", owner="a").stderr)
 
     def test_broken_or_hanging_helper_never_grants(self):
         self.pool(helper_timeout=2)
         for bad in ({"broken": "free"}, {"hang": "free"}):
             self.state(**{"broken": None, "hang": None, **bad})
-            r = self.dibs("claim", "mac:small", owner="a")
+            r = self.dibs("claim", "mac:mem=5", owner="a")
             self.assertEqual(r.returncode, 2, bad)
             self.assertIn("can't tell what is free", r.stderr)
         self.pool(helper=str(self.dir / "gone.py"), helper_timeout=2)
-        self.assertEqual(self.dibs("claim", "mac:small", owner="a").returncode, 2)
+        self.assertEqual(self.dibs("claim", "mac:mem=5", owner="a").returncode, 2)
         self.assertEqual(self.dibs("claim", "gpu", owner="a").returncode, 0)  # devices still work
 
     # --- showing
 
     def test_status_row_has_no_owner(self):
-        self.dibs("claim", "mac:big", "--note", "why", owner="a")
-        self.waiter("mac:big", owner="b")
+        self.dibs("claim", "mac:mem=14,disk=5", "--note", "why", owner="a")
+        self.waiter("mac:mem=14,disk=5", owner="b")
         self.assertTrue(self.wait_for(lambda: len(self.tickets()) == 1))
         rows = json.loads(self.dibs("status", "--json").stdout)
         row, = [r for r in rows if r["resource"] == "mac"]
@@ -654,16 +711,39 @@ d.main()"""
         self.assertEqual([r["resource"] for r in rows], ["gpu", "mac", "phone"])
         text = self.dibs("status").stdout
         self.assertIn("mac: 7 GB mem, 25 GB disk left to claim", text)
-        self.assertRegex(text, r'  a: big, 14 GB mem, 5 GB disk \(\d+s\) — "why"')
+        self.assertRegex(text, r'  a: 14 GB mem, 5 GB disk \(\d+s\) — "why"')
         self.assertRegex(text, r"  queue: b \(\d+s")
         self.assertIn("mac — 7 GB mem, 25 GB disk left", self.dibs("status", "--xbar").stdout)
 
     def test_every_finished_job_is_logged_with_its_peak(self):
         self.state(used={"mem": 9, "disk": 0})
-        self.dibs("run", "mac:big", "--", sys.executable, "-c", "import time; time.sleep(1)",
-                  owner="a")
+        self.dibs("run", "mac:mem=14,disk=5", "--", sys.executable, "-c",
+                  "import time; time.sleep(1)", owner="a")
         row = json.loads((self.dir / "pools" / "mac.log.jsonl").read_text())
-        self.assertEqual((row["job"], row["peak"]["mem"], row["exit"]), ("big", 9, 0))
+        self.assertEqual((row["job"], row["peak"]["mem"], row["exit"]), (JOBS["big"], 9, 0))
+
+    def test_past_shows_what_jobs_really_used(self):
+        self.assertIn("no finished job", self.dibs("past", "mac").stdout)
+        for used, note, cmd in ((9, "app build", "import time; time.sleep(1)"),
+                                (3, "unit tests", "import time, sys; time.sleep(1); sys.exit(5)")):
+            self.state(used={"mem": used, "disk": 2})
+            r = self.dibs("run", "--note", note, "mac:mem=4,disk=3", "--",
+                          sys.executable, "-c", cmd, owner="a")
+            self.assertIn(f"gave back mac:mem=4,disk=3; used at most {used} GB mem, 2 GB disk",
+                          r.stderr)
+        first, second = self.dibs("past", "mac").stdout.splitlines()
+        self.assertRegex(first, r'^9 GB mem, 2 GB disk \(claimed mem=4,disk=3\), \d+s, a in '
+                                r'.+: "app build"$')
+        self.assertRegex(second, r'^3 GB mem, 2 GB disk .+: "unit tests", failed \(5\)$')
+        self.assertEqual(self.dibs("past", "mac", "UNIT").stdout.splitlines(), [second])
+        self.assertEqual(self.dibs("past", "gpu").returncode, 1)
+
+    def test_a_name_is_no_estimate(self):
+        for ask in ("mac:android", "mac"):
+            r = self.dibs("claim", ask, owner="a")
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("Give your best estimate, like mac:mem=N,disk=N", r.stderr)
+            self.assertIn("dibs past mac", r.stderr)
 
 
 if __name__ == "__main__":

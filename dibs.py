@@ -34,8 +34,9 @@ A pool is a resource you claim an amount of, such as this machine's memory
 and disk. Its entry in resources.json names a helper program that measures
 it (see README, "Pools"):
 
-    dibs run --wait mac:android -- ./gradlew assembleDebug
+    dibs run --wait mac:mem=14,disk=4 -- ./gradlew assembleDebug
     dibs claim --wait phone-a mac:mem=4,disk=2
+    dibs past mac                 # what finished jobs really used, for your next estimate
     dibs release mac              # delete the job's output, give back its disk
 
 Exit codes:  0 ok · 2 busy · 3 not held by you · 4 wait timeout · 1 error
@@ -198,9 +199,7 @@ def split_names(names):
 
 
 def parse_ask(pool, cfg, ask):
-    """'android' or 'mem=4,disk=2' -> {"mem": 4, "disk": 2}"""
-    if ask in cfg["jobs"]:
-        return dict(cfg["jobs"][ask])
+    """'mem=4,disk=2' -> {"mem": 4, "disk": 2}"""
     want = {}
     for part in ask.split(",") if "=" in ask else []:
         kind, _, number = part.partition("=")
@@ -210,9 +209,9 @@ def parse_ask(pool, cfg, ask):
             break
         want[kind] = float(number)
     if not want:
-        known = [f"{pool}:{j}" for j in cfg["jobs"]]
-        known.append(pool + ":" + ",".join(f"{k}=N" for k in cfg["reserve"]))
-        raise SystemExit(f"dibs: say how much of {pool} you need: {' or '.join(known)}")
+        raise SystemExit(f"dibs: how much of {pool} will it use at most? Give your best estimate, "
+                         f"like {pool}:{','.join(f'{k}=N' for k in cfg['reserve'])}. "
+                         f"What earlier jobs used: dibs past {pool}")
     return want
 
 
@@ -408,16 +407,13 @@ def pool_config(name, reg=None):
     entry = (registry() or {} if reg is None else reg).get(name)
     if not isinstance(entry, dict):
         return None
-    cfg = {"pool": name, "description": "", "unit": "", "keep": [], "jobs": {}, "forget_after_hours": 24,
-           "measure_every": 5, "helper_timeout": 5, **entry}
-    amounts = [cfg.get("reserve"), *(cfg["jobs"].values() if isinstance(cfg["jobs"], dict)
-                                     else [None])]
-    if not (NAME_RE.match(name) and isinstance(cfg.get("helper"), str) and cfg.get("reserve")
-            and all(isinstance(m, dict) and all(is_amount(v) for v in m.values())
-                    and m.keys() <= cfg["reserve"].keys() for m in amounts)):
-        raise SystemExit(f'dibs: pool {name!r} in resources.json needs "helper", "reserve" '
-                         '{"mem": 6, ...} and "jobs" {"name": {"mem": 4, ...}} that use '
-                         "the same words")
+    cfg = {"pool": name, "description": "", "unit": "", "keep": [],
+           "forget_after_hours": 24, "measure_every": 5, "helper_timeout": 5, **entry}
+    reserve = cfg.get("reserve")
+    if not (NAME_RE.match(name) and isinstance(cfg.get("helper"), str) and reserve
+            and isinstance(reserve, dict) and all(is_amount(v) for v in reserve.values())):
+        raise SystemExit(f'dibs: pool {name!r} in resources.json needs "helper" and "reserve", '
+                         'such as {"mem": 6}')
     return cfg
 
 
@@ -616,7 +612,7 @@ def wind_down(cfg, c, code, alive=True):
             ask_helper(cfg, "stop", c, timeout=30)
         except HelperError as e:
             print(f"dibs: {cfg['pool']} helper: {e}", file=sys.stderr)
-        log = {k: c.get(k) for k in ("job", "want", "peak", "owner", "root")}
+        log = {k: c.get(k) for k in ("job", "want", "peak", "owner", "root", "note")}
         log.update(exit=code, seconds=round(time.time() - c.get("started", time.time())),
                    ended=now_iso())
         try:
@@ -690,11 +686,20 @@ def all_there(paths):
     return all(os.path.exists(p) for p in paths)
 
 
-def in_all(w):
-    """What the job may take in all, with the output that is there already."""
-    have = w.get("have") or {}
-    return {k: max(v, have[k] + v * REBUILD) if have.get(k) else v
-            for k, v in w["want"].items()}
+def already(w, c):
+    """The output the job writes over, as measured now, or else as its claim `c` last knew."""
+    known = c and any(os.path.lexists(p) for p in c["outputs"])
+    return w.get("have") or (c["used"] if known else {})
+
+
+def in_all(w, c=None):
+    """What the job may take in all, with the output that is there already. On a claim of its
+    own (`c`) a rebuild asks for no more than that has left, so it never waits for others."""
+    there, all_of_it = already(w, c), {}
+    for k, v in w["want"].items():
+        more = v * REBUILD if there.get(k) else 0
+        all_of_it[k] = max(v, there.get(k, 0) + (min(more, unused(c, k)) if c else more))
+    return all_of_it
 
 
 class Room:
@@ -733,9 +738,9 @@ class Room:
 
     def extra(self, pool, w, owner):
         """What this claim needs on top of what is there or its owner already holds for it."""
-        c, have = reusable(self.look(pool)["claims"], owner, w), w.get("have") or {}
-        extra = {k: v - max(have.get(k, 0), c["used"].get(k, 0) if c else 0)
-                 - (unused(c, k) if c else 0) for k, v in in_all(w).items()}
+        c = reusable(self.look(pool)["claims"], owner, w)
+        extra = {k: v - already(w, c).get(k, 0) - (unused(c, k) if c else 0)
+                 for k, v in in_all(w, c).items()}
         return {k: v for k, v in extra.items() if v > 0}
 
     def missing(self, pool, extra):
@@ -813,10 +818,15 @@ def unused(c, kind):
 
 
 def reusable(claims, owner, w):
-    """The owner's idle claim for the same job in the same checkout, if any."""
-    return next((c for c in claims if c["owner"] == owner and not c.get("doing")
-                 and c.get("job") == w["job"]
-                 and (c.get("root") == w["root"] or not c.get("last_used"))), None)
+    """The owner's idle claim this job goes on with, if any: one whose output it writes over,
+    all of it, or else one for the same amounts in the same checkout. If it writes over some
+    output, that must not be a claim with other output."""
+    had = set(w.get("had") or [])
+    idle = [(c, {p for p in c["outputs"] if os.path.lexists(p)}) for c in claims
+            if c["owner"] == owner and not c.get("doing")]
+    return next((c for c, there in idle if there and there <= had),
+                next((c for c, there in idle if c["want"] == w["want"] and not (had and there)
+                      and (c.get("root") == w["root"] or not c.get("last_used"))), None))
 
 
 def take_pools(a, room, wants, devices, owner, group):
@@ -832,9 +842,8 @@ def take_pools(a, room, wants, devices, owner, group):
                       "used": {}, "outputs": [], "last_used": None, "group": None, "note": None}
             undo.append((pool, before, c))
             c.pop("ended", None)
-            there = {k: max(v, c["used"].get(k, 0)) for k, v in (w.get("have") or {}).items()}
-            c.update(roots=[], job=w["job"], root=w["root"], want=w["want"], hold=in_all(w),
-                     used={**c["used"], **there}, have=w.get("have") or {},
+            c.update(roots=[], job=w["job"], root=w["root"], want=w["want"], hold=in_all(w, before),
+                     used=dict(already(w, before)), have=w.get("have") or {},
                      had=w.get("had") or [], peak={},
                      t=time.time(), note=a.note or c["note"], group=group or c["group"],
                      host=socket.gethostname().split(".")[0], doing=None)
@@ -907,7 +916,7 @@ def give_back(pool, cid, force=False, if_older_than=None):
                      if shares_checkout(c, [o["root"], *o.get("roots", [])])), None)
         if near:  # it may be writing to the same folders, or deleting them
             what = "running" if near["doing"] == "run" else "cleaning"
-            print(f"{pool}: {near['owner']} is {what} {near['job']} in the same checkout; "
+            print(f"{pool}: {near['owner']} is {what} in the same checkout; "
                   f"release {c['job']} when that is done", file=sys.stderr)
             return 3
         fd = start_doing(pool, c, "clean")
@@ -1033,7 +1042,8 @@ def run_in_pool(a, argv):
             kept = claim_path(pool, c).exists() and settle(pool, c)
             unlock_fd(a.run_fd)
             os.close(a.run_fd)
-        print(f"gave back {pool}:{c['job']}" + (
+        peak = amounts(c["peak"], cfg["unit"])
+        print(f"gave back {pool}:{c['job']}" + (f"; used at most {peak}" if peak else "") + (
             f"; its output stays. When you no longer need it: dibs release {pool}"
             if kept else ""), file=sys.stderr)
     return rc
@@ -1068,9 +1078,9 @@ def claim_line(c, unit):
         c.get("doing"), ", output kept" if c["outputs"] else "")
     note = f' — "{c["note"]}"' if c.get("note") else ""
     have = c.get("have") or {}
-    held = "".join(f", {amount(v, unit)} {k}" + (f" ({amount(have[k])} was there)" if have.get(k)
+    held = ", ".join(f"{amount(v, unit)} {k}" + (f" ({amount(have[k])} was there)" if have.get(k)
                                                  else "") for k, v in c["hold"].items())
-    return f"{c['owner']}: {c['job']}{held} ({age_str(c['since'])}{state}){note}"
+    return f"{c['owner']}: {held or amount(0, unit)} ({age_str(c['since'])}{state}){note}"
 
 
 def pool_text(row):
@@ -1384,6 +1394,31 @@ def cmd_status(a):
     return 0
 
 
+def cmd_past(a):
+    """What finished jobs really used: the best base for the next estimate."""
+    cfg = pool_config(a.pool)
+    if cfg is None:
+        raise SystemExit(f"dibs: {a.pool!r} is not a pool")
+    try:
+        lines = (POOLS / f"{a.pool}.log.jsonl").read_text().splitlines()
+    except OSError:
+        lines = []
+    found = []
+    for line in lines:
+        try:
+            j = json.loads(line)
+            text = (f"{amounts(j['peak'], cfg['unit'])} (claimed {j['job']}), "
+                    f"{j['seconds']}s, {j['owner']} in {j['root']}")
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+        text += f": {json.dumps(j['note'], ensure_ascii=False)}" if j.get("note") else ""
+        text += f", failed ({j['exit']})" if j.get("exit") else ""
+        if j["peak"] and all(w.lower() in text.lower() for w in a.words):
+            found.append(text)
+    print("\n".join(found[-10:]) or f"{a.pool}: no finished job like that yet")
+    return 0
+
+
 def cmd_wait(a):
     for name in a.resources:
         if pool_config(name.partition(":")[0]):
@@ -1520,6 +1555,11 @@ def main():
     sp.add_argument("--xbar", action="store_true",
                     help="xbar/SwiftBar plugin output")
     sp.set_defaults(fn=cmd_status)
+
+    sp = sub.add_parser("past", help="what a pool's last finished jobs really used")
+    sp.add_argument("pool")
+    sp.add_argument("words", nargs="*", help="only jobs with these words in their line")
+    sp.set_defaults(fn=cmd_past)
 
     sp = sub.add_parser("wait", help="block until resources are free (no claim)")
     sp.add_argument("resources", nargs="+", metavar="resource")
