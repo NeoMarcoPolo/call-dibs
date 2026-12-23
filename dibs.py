@@ -30,11 +30,21 @@ claim without --wait can't jump ahead of one. A waiter still blocked on
 something else doesn't hold up devices it isn't using yet. Its place lasts
 only while the wait runs.
 
+A pool is a resource you claim an amount of, such as this machine's memory
+and disk. Its entry in resources.json names a helper program that measures
+it (see README, "Pools"):
+
+    dibs run --wait mac:android -- ./gradlew assembleDebug
+    dibs claim --wait phone-a mac:mem=4,disk=2
+    dibs release mac              # delete the job's output, give back its disk
+
 Exit codes:  0 ok · 2 busy · 3 not held by you · 4 wait timeout · 1 error
 """
 import argparse
+import errno
 import getpass
 import json
+import math
 import os
 import re
 import signal
@@ -44,6 +54,12 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+    import msvcrt
+
 __version__ = "0.4.1"
 
 LEDGER = Path(os.environ.get("DIBS_DIR", Path.home() / ".dibs"))
@@ -51,6 +67,8 @@ QUEUE = LEDGER / "queue"  # one ticket per waiting claim
 STALE = 15  # seconds without a heartbeat before a waiter counts as gone
 BUSY_WAIT = 10  # seconds to wait out another process holding a lock file (Windows)
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+POOLS = LEDGER / "pools"  # one folder per pool, one file per claim
+LAPSE = 15 * 60  # seconds a pool claim may sit there before anything runs on it
 
 
 def now_iso():
@@ -159,6 +177,50 @@ def check_names(names):
     return sorted(set(names))
 
 
+def split_names(names):
+    """Claim targets as (devices, wants): wants maps each pool to the job,
+    the amounts it needs and the checkout it is for."""
+    devices, wants = [], {}
+    for name in names:
+        pool, colon, ask = name.partition(":")
+        check_names([pool])
+        cfg = pool_config(pool)
+        if cfg is None:
+            if colon:
+                raise SystemExit(f"dibs: {pool!r} is one thing, not a pool; claim it as {pool}")
+            devices.append(name)
+            continue
+        if pool in wants:
+            raise SystemExit(f"dibs: ask for {pool} once per call, with the total amount")
+        wants[pool] = {"job": ask, "want": parse_ask(pool, cfg, ask), "root": checkout()}
+    return sorted(set(devices)), wants
+
+
+def parse_ask(pool, cfg, ask):
+    """'android' or 'mem=4,disk=2' -> {"mem": 4, "disk": 2}"""
+    if ask in cfg["jobs"]:
+        return dict(cfg["jobs"][ask])
+    want = {}
+    for part in ask.split(",") if "=" in ask else []:
+        kind, _, number = part.partition("=")
+        if (kind not in cfg["reserve"] or kind in want
+                or not re.match(r"^\d{1,9}(\.\d+)?\Z", number)):
+            want = None
+            break
+        want[kind] = float(number)
+    if not want:
+        known = [f"{pool}:{j}" for j in cfg["jobs"]]
+        known.append(pool + ":" + ",".join(f"{k}=N" for k in cfg["reserve"]))
+        raise SystemExit(f"dibs: say how much of {pool} you need: {' or '.join(known)}")
+    return want
+
+
+def checkout():
+    """The git checkout we are in, or just the current folder."""
+    here = Path.cwd()
+    return str(next((d for d in (here, *here.parents) if (d / ".git").exists()), here))
+
+
 def holder_line(resource, rec):
     note = f' — "{rec["note"]}"' if rec.get("note") else ""
     grp = f" [group {rec['group']}]" if rec.get("group") else ""
@@ -179,7 +241,10 @@ def ledger_rows():
     reg = registry() or {}
     rows = {name: {"resource": name, "description": desc}
             for name, desc in sorted(reg.items())
-            if isinstance(desc, str)}  # list values are groups, not resources
+            if isinstance(desc, str) or pool_config(name, reg)}  # lists are groups
+    for name in rows:
+        if not isinstance(reg[name], str):
+            rows[name] = pool_row(name)
     for rec in current_locks():
         name = rec["resource"]
         desc = reg.get(name, "")
@@ -189,7 +254,8 @@ def ledger_rows():
         for r in t["resources"]:
             rows.setdefault(r, {"resource": r, "description": ""}).setdefault(
                 "waiting", []).append(
-                {k: t.get(k) for k in ("owner", "since", "note", "resources", "host")})
+                {k: t[k] for k in ("owner", "since", "note", "resources", "host", "wants")
+                 if k in t})
     return list(rows.values())
 
 
@@ -278,30 +344,40 @@ def live_tickets():
     return sorted(out, key=lambda t: (t["t"], str(t["id"])))
 
 
-def next_in_line(resources, owner, me=None):
+def next_in_line(resources, owner, me=None, room=None):
     """The waiter ahead of this claim who is next for one of `resources`,
     or None. Oldest first, a waiter whose devices are all free (and not
     promised to someone older) is next for them; a waiter still blocked
     elsewhere reserves nothing. Without a ticket (`me`) a claim stands at
-    the back of the line. Tickets never block their own owner."""
+    the back of the line. Tickets never block their own owner.
+
+    `room` collects what the waiters ahead do to each pool: one that fits
+    has its amounts set aside, one that doesn't gets first call on what it
+    is short of."""
+    room = room or Room()
     taken = {rec["resource"]: rec.get("owner") for rec in current_locks()}
     for t in live_tickets():
         if t["id"] == me:
             break
-        if all(taken.get(r, t["owner"]) == t["owner"] for r in t["resources"]):
-            if t["owner"] != owner and set(resources) & set(t["resources"]):
-                return t
-            taken.update((r, t["owner"]) for r in t["resources"])
+        wants = t.get("wants") if isinstance(t.get("wants"), dict) else {}
+        devices = [r for r in t["resources"] if r not in wants]
+        if any(taken.get(r, t["owner"]) != t["owner"] for r in devices):
+            continue
+        if not room.set_aside(wants, t, mine=t["owner"] == owner):
+            continue
+        if t["owner"] != owner and set(resources) & set(devices):
+            return t
+        taken.update((r, t["owner"]) for r in devices)
     return None
 
 
-def busy_reason(resources, owner, me=None):
+def busy_reason(resources, owner, me=None, room=None):
     """Why this claim can't go ahead right now, or None if it can try."""
     for r in resources:
         rec = read_lock(lock_path(r))
         if rec and rec.get("owner") != owner:
             return holder_line(r, rec)
-    t = next_in_line(resources, owner, me)
+    t = next_in_line(resources, owner, me, room)
     if t is None:
         return None
     r = next(r for r in resources if r in t["resources"])
@@ -324,6 +400,647 @@ def take_all(resources, owner, note, group):
     return None
 
 
+# --- pools: resources you claim an amount of ---------------------------------
+
+def pool_config(name, reg=None):
+    """The pool's settings, or None if `name` isn't a pool."""
+    entry = (registry() or {} if reg is None else reg).get(name)
+    if not isinstance(entry, dict):
+        return None
+    cfg = {"pool": name, "description": "", "unit": "", "keep": [], "jobs": {}, "forget_after_hours": 24,
+           "measure_every": 5, "helper_timeout": 5, **entry}
+    amounts = [cfg.get("reserve"), *(cfg["jobs"].values() if isinstance(cfg["jobs"], dict)
+                                     else [None])]
+    if not (NAME_RE.match(name) and isinstance(cfg.get("helper"), str) and cfg.get("reserve")
+            and all(isinstance(m, dict) and all(is_amount(v) for v in m.values())
+                    and m.keys() <= cfg["reserve"].keys() for m in amounts)):
+        raise SystemExit(f'dibs: pool {name!r} in resources.json needs "helper", "reserve" '
+                         '{"mem": 6, ...} and "jobs" {"name": {"mem": 4, ...}} that use '
+                         "the same words")
+    return cfg
+
+
+def is_amount(v):
+    return (isinstance(v, (int, float)) and not isinstance(v, bool)
+            and math.isfinite(v) and v >= 0)
+
+
+def pool_names():
+    return [n for n, v in (registry() or {}).items() if isinstance(v, dict)]
+
+
+class HelperError(Exception):
+    pass
+
+
+def ask_helper(cfg, verb, claim=None, timeout=None):
+    """Run the pool's helper: the claim goes in as JSON, a JSON object comes out."""
+    import subprocess
+    helper = os.path.expanduser(cfg["helper"])
+    argv = ([sys.executable] if helper.endswith(".py") else []) + [helper, verb]
+    try:
+        r = subprocess.run(argv, input=json.dumps(dict(claim or {}, pool=cfg["pool"])),
+                           capture_output=True, encoding="utf-8",
+                           timeout=timeout or cfg["helper_timeout"])
+        out = json.loads(r.stdout) if r.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        raise HelperError(f"{verb}: {e}")
+    if not isinstance(out, dict):
+        last = (r.stderr.strip().splitlines() or [f"exit {r.returncode}"])[-1]
+        raise HelperError(f"{verb}: {last}")
+    return out
+
+
+class ledger_lock:
+    """Pool claims are checked and written one at a time, under this lock.
+    The system drops it if we die."""
+
+    def __enter__(self):
+        POOLS.mkdir(parents=True, exist_ok=True)
+        self.fd = os.open(POOLS / ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+        lock_fd(self.fd)
+
+    def __exit__(self, *exc):
+        unlock_fd(self.fd)
+        os.close(self.fd)
+
+
+def lock_fd(fd):
+    if fcntl:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return
+    while True:
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            return msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError as e:
+            if e.errno not in (errno.EACCES, errno.EDEADLK):
+                raise  # not just someone else holding it
+            time.sleep(0.05)
+
+
+def unlock_fd(fd):
+    if fcntl:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    else:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+
+def claim_path(pool, c, ext="json"):
+    return POOLS / pool / f"{c['id']}.{ext}"
+
+
+def start_doing(pool, c, what):
+    """Mark the claim busy. The proof is a system lock on its .run file, which
+    a job's command inherits: it is gone exactly when the job is, whatever
+    killed it."""
+    c["doing"] = what
+    write_claim(pool, c)
+    fd = os.open(claim_path(pool, c, "run"), os.O_CREAT | os.O_RDWR, 0o600)
+    lock_fd(fd)
+    return fd
+
+
+def is_doing(pool, c):
+    if not c.get("doing"):
+        return False
+    try:
+        fd = os.open(claim_path(pool, c, "run"), os.O_RDWR)
+    except OSError:
+        return False
+    try:
+        if fcntl:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)  # two lookers don't clash
+        else:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            unlock_fd(fd)
+        return False
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+
+
+def pool_claims(pool):
+    """Every claim on the pool, oldest first. Files that aren't claims are skipped."""
+    out = []
+    for p in (POOLS / pool).glob("*.json"):
+        try:
+            c = json.loads(wait_out_busy(p.read_text))
+        except (OSError, ValueError):
+            continue
+        if (isinstance(c, dict) and c.get("id") == p.stem and isinstance(c.get("owner"), str)
+                and isinstance(c.get("t"), (int, float))
+                and all(isinstance(c.get(k), dict) and all(is_amount(v) for v in c[k].values())
+                        for k in ("want", "hold", "used", "peak"))):
+            out.append(c)
+    return sorted(out, key=lambda c: (c["t"], c["id"]))
+
+
+def write_claim(pool, c):
+    path = claim_path(pool, c)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}")
+    tmp.write_text(json.dumps(c, indent=2))
+    wait_out_busy(lambda: os.replace(tmp, path))
+
+
+def drop_claim(pool, c):
+    unlink_lock(claim_path(pool, c))
+    unlink_lock(claim_path(pool, c, "run"))
+
+
+def holds_output(c):
+    return bool(c.get("unsure") or any(os.path.lexists(p) for p in c["outputs"]))
+
+
+def lapsed(c):
+    """Claimed, or claimed again, but nothing ran on it in time."""
+    if c.get("doing"):
+        return False
+    return time.time() - c["t"] > LAPSE or c["t"] < (c.get("last_used") or 0)
+
+
+def tidy_pool(cfg):
+    """Drop what no longer counts, such as the memory of a job that died.
+    Call with the ledger lock held; returns the claims."""
+    pool = cfg["pool"]
+    for c in pool_claims(pool):
+        if c.get("doing") and not is_doing(pool, c):
+            wind_down(cfg, c, None, alive=False)
+            settle(pool, c)
+        elif lapsed(c) and not holds_output(c):
+            drop_claim(pool, c)
+        elif lapsed(c) and only(c["hold"], cfg["keep"]) != c["hold"]:
+            c["hold"] = only(c["hold"], cfg["keep"])
+            write_claim(pool, c)
+    return pool_claims(pool)
+
+
+def only(amounts, kinds):
+    return {k: v for k, v in amounts.items() if k in kinds}
+
+
+def counted_claims(pool, keep):
+    """The claims as they count right now, for looking only: what tidy_pool
+    would drop is already left out."""
+    out = []
+    for c in pool_claims(pool):
+        if c.get("doing") and not is_doing(pool, c):
+            c.update(doing="gone", hold=only(c["hold"], keep))
+        elif lapsed(c):
+            c["hold"] = only(c["hold"], keep)
+            if not holds_output(c):
+                continue
+        out.append(c)
+    return out
+
+
+def last_write(pool, c):
+    try:
+        return claim_path(pool, c).stat().st_mtime
+    except OSError:
+        return time.time()
+
+
+def wind_down(cfg, c, code, alive=True):
+    """The job is over: stop its helpers and work out what its output still
+    takes. Slow, so a run does this before it takes the ledger lock."""
+    if c["doing"] == "run":
+        # A dead job's last sign of life is its last write to the claim.
+        c["ended"] = time.time() if alive else last_write(cfg["pool"], c) + cfg["measure_every"]
+        c["unsure"] = not measure(cfg, c, final=True, alive=alive)  # output we don't know of?
+        try:
+            ask_helper(cfg, "stop", c, timeout=30)
+        except HelperError as e:
+            print(f"dibs: {cfg['pool']} helper: {e}", file=sys.stderr)
+        log = {k: c.get(k) for k in ("job", "want", "peak", "owner", "root")}
+        log.update(exit=code, seconds=round(time.time() - c.get("started", time.time())),
+                   ended=now_iso())
+        try:
+            with open(POOLS / f"{cfg['pool']}.log.jsonl", "a") as f:
+                f.write(json.dumps(log) + "\n")
+        except OSError:
+            pass  # say, the disk is full: giving back matters more
+        c["hold"] = only(c["hold"], cfg["keep"])
+        c["used"] = only(c["used"], cfg["keep"])
+        c["last_used"] = time.time()
+
+
+def settle(pool, c):
+    """Give back everything but that. True if a claim is left for the output."""
+    c["doing"] = None
+    if not c["outputs"] and not c.get("unsure"):
+        drop_claim(pool, c)
+        return False
+    write_claim(pool, c)
+    return True
+
+
+def measure(cfg, c, final=False, alive=True):
+    """Ask what the job really uses. No answer keeps the last numbers, which
+    makes the job look bigger than it is, never smaller. The last look may
+    take longer: it is the one that has to find all the output."""
+    ask = dict(c, final=final)
+    if final:
+        ask["shared"] = other_outputs(pool_claims(cfg["pool"]), c)
+    if not alive:
+        ask["pid"] = None  # by now that number may be someone else's
+    try:
+        got = ask_helper(cfg, "used", ask, timeout=60 if final else None)
+    except HelperError:
+        return False
+    used, outputs = got.get("used"), got.get("outputs")
+    if isinstance(used, dict) and all(is_amount(v) for v in used.values()):
+        c["used"] = used
+        c["peak"] = {k: max(v, c["peak"].get(k, 0)) for k, v in used.items()}
+    if isinstance(outputs, list):
+        c["outputs"] = outputs
+    if isinstance(got.get("roots"), list):
+        c["roots"] = got["roots"]  # where it really works, wherever it was started
+    if "seen" in got:
+        c["seen"] = got["seen"]  # the helper's own notes, handed back next time
+    return True
+
+
+def other_outputs(claims, c):
+    return sorted({p for other in claims if other["id"] != c["id"] for p in other["outputs"]})
+
+
+class Room:
+    """What is left in each pool, seen once, for one look at the line."""
+
+    def __init__(self, measure_jobs=False):
+        self.measure_jobs = measure_jobs
+        self.pools = {}
+        self.short = {}  # pool -> kinds the claim itself is short of
+
+    def look(self, pool):
+        """{"left", "claims", "first"}, or {"error"} when nobody can tell."""
+        if pool not in self.pools:
+            cfg = pool_config(pool)
+            claims = counted_claims(pool, cfg["keep"] if cfg else [])
+            try:
+                if cfg is None:
+                    raise HelperError("not in resources.json any more")
+                # What a job used a moment ago may be free by now and still be
+                # its own. So before granting anything, look at the jobs before
+                # and after, and count the lower number.
+                jobs = [c for c in claims if self.measure_jobs and c.get("doing") == "run"]
+                before = [dict(c["used"]) if measure(cfg, c) else {} for c in jobs]
+                free = ask_helper(cfg, "free")
+                for c, was in zip(jobs, before):
+                    now = c["used"] if measure(cfg, c) else {}
+                    c["used"] = {k: min(v, was.get(k, 0)) for k, v in now.items()}
+                if not all(is_amount(free.get(k)) for k in cfg["reserve"]):
+                    raise HelperError(f"free: no number for {', '.join(cfg['reserve'])}")
+                left = {k: free[k] - r - sum(unused(c, k) for c in claims)
+                        for k, r in cfg["reserve"].items()}
+                self.pools[pool] = {"left": left, "claims": claims, "first": {}}
+            except HelperError as e:
+                self.pools[pool] = {"error": str(e), "claims": claims}
+        return self.pools[pool]
+
+    def extra(self, pool, w, owner):
+        """What this claim needs on top of what its owner already holds for it."""
+        c = reusable(self.look(pool)["claims"], owner, w)
+        extra = {k: v - (max(unused(c, k), 0) + c["used"].get(k, 0) if c else 0)
+                 for k, v in w["want"].items()}
+        return {k: v for k, v in extra.items() if v > 0}
+
+    def missing(self, pool, extra):
+        left = self.look(pool)["left"]
+        return [k for k, v in extra.items() if v > left.get(k, 0) + 1e-9]
+
+    def could_fit(self, pool, extra):
+        """Would it fit if every claim gave everything back?"""
+        p = self.look(pool)
+        return all(v <= p["left"].get(k, 0) + sum(max(c["hold"].get(k, 0), c["used"].get(k, 0))
+                                                  for c in p["claims"]) + 1e-9
+                   for k, v in extra.items())
+
+    def set_aside(self, wants, t, mine):
+        """A waiter ahead of us: True if it could go right now."""
+        extras = {}
+        for pool, w in wants.items():
+            if "error" in self.look(pool):
+                return False
+            extras[pool] = self.extra(pool, w, t["owner"])
+        if any(self.look(pool)["first"].get(k, t)["owner"] != t["owner"]
+               for pool, e in extras.items() for k in e):
+            return False  # someone older has first call on that, so it can't go yet
+        short = {pool: m for pool, e in extras.items() if (m := self.missing(pool, e))}
+        if short:
+            if not mine and all(self.could_fit(p, extras[p]) for p in short):
+                for pool, kinds in short.items():
+                    for k in kinds:
+                        self.look(pool)["first"].setdefault(k, t)
+            return False
+        if not mine:
+            for pool, e in extras.items():
+                for k, v in e.items():
+                    self.look(pool)["left"][k] -= v
+        return True
+
+    def why_not(self, wants, owner):
+        """Why these amounts can't be had right now, or None."""
+        why = []
+        for pool, w in wants.items():
+            p, unit = self.look(pool), pool_config(pool)["unit"]
+            if "error" in p:
+                return f"{pool}: can't tell what is free ({p['error']})"
+            for c in p["claims"]:
+                if c.get("doing") == "clean" and shares_checkout(c, [w["root"]]):
+                    return f"{pool}: old build output in {w['root']} is being deleted"
+            extra = self.extra(pool, w, owner)
+            missing = self.missing(pool, extra)
+            if missing and self.could_fit(pool, extra):
+                self.short[pool] = missing
+            for k, v in extra.items():
+                left = max(p["left"].get(k, 0), 0)
+                if k in missing:
+                    why.append(f"{pool}: {amount(v - left, unit)} {k} short "
+                               f"(needs {amount(v)}, {amount(left)} left)")
+                elif k in p["first"]:
+                    t = p["first"][k]
+                    why.append(f"{pool}: {k} goes first to {t['owner']} "
+                               f"(waiting {age_str(t['since'])})")
+        return "; ".join(why) or None
+
+
+def shares_checkout(c, roots):
+    def inside(path, folder):
+        return path == folder or path.startswith(folder + os.sep)
+    mine = {c.get("root"), *c["outputs"]} - {None}
+    return any(inside(p, root) or inside(root, p) for p in mine for root in roots if root)
+
+
+def unused(c, kind):
+    """What the claim may still take: asked for, but not in use yet."""
+    return max(0, c["hold"].get(kind, 0) - c["used"].get(kind, 0))
+
+
+def reusable(claims, owner, w):
+    """The owner's idle claim for the same job in the same checkout, if any."""
+    return next((c for c in claims if c["owner"] == owner and not c.get("doing")
+                 and c.get("job") == w["job"]
+                 and (c.get("root") == w["root"] or not c.get("last_used"))), None)
+
+
+def take_pools(a, room, wants, devices, owner, group):
+    """Write the pool claims and take the devices, or neither. Call with the
+    ledger lock held. For `run`, the claim is marked running right away, so a
+    second run by the same owner can't slip onto it."""
+    undo, a.run_fd, done = [], None, False
+    try:
+        for pool, w in wants.items():
+            c = reusable(room.look(pool)["claims"], owner, w)
+            before = c and json.loads(json.dumps(c))
+            c = c or {"id": os.urandom(4).hex(), "owner": owner, "since": now_iso(),
+                      "used": {}, "outputs": [], "last_used": None, "group": None, "note": None}
+            undo.append((pool, before, c))
+            c.pop("ended", None)
+            c.update(roots=[], job=w["job"], root=w["root"], want=w["want"], hold=dict(w["want"]), peak={},
+                     t=time.time(), note=a.note or c["note"], group=group or c["group"],
+                     host=socket.gethostname().split(".")[0], doing=None)
+            if getattr(a, "running", False):
+                c.update(started=time.time(), pid=os.getpid())
+                a.run_fd, a.run_claim = start_doing(pool, c, "run"), c
+            else:
+                write_claim(pool, c)
+        why = take_all(devices, owner, a.note, group)
+        done = why is None
+        return why
+    finally:
+        if not done:  # a device was taken, or something broke halfway
+            for pool, before, c in undo:
+                write_claim(pool, before) if before else drop_claim(pool, c)
+
+
+def clean_forgotten(room):
+    """Someone waits for room that a claim nobody used for a long time still
+    takes: clean up the oldest one. True if that gave anything back."""
+    for pool, kinds in room.short.items():
+        cfg = pool_config(pool)
+        old = time.time() - cfg["forget_after_hours"] * 3600
+        for c in room.look(pool)["claims"]:
+            if set(kinds) & set(cfg["keep"]) and is_forgotten(c, old):
+                print(f"{pool}: nobody used the output of {c['owner']} for "
+                      f"{cfg['forget_after_hours']}h; cleaning it", file=sys.stderr, flush=True)
+                if give_back(pool, c["id"], if_older_than=old) == 0:
+                    return True
+    return False
+
+
+def is_forgotten(c, since):
+    return bool(not c.get("doing") and c.get("last_used") and max(c["last_used"], c["t"]) < since)
+
+
+def give_back(pool, cid, force=False, if_older_than=None):
+    """Delete the claim's output, then the claim. The slow part runs without
+    the ledger lock, so the line keeps moving."""
+    cfg = pool_config(pool)
+    with ledger_lock():
+        claims = tidy_pool(cfg)
+        c = next((c for c in claims if c["id"] == cid), None)
+        if c is None:
+            return 0
+        if is_doing(pool, c):
+            if not force or c["doing"] == "clean":
+                state = "running" if c["doing"] == "run" else "being cleaned"
+                print(f"{pool}: {c['job']} is still {state} ({c['id']})", file=sys.stderr)
+                return 3
+            drop_claim(pool, c)  # its command may still write there: delete nothing
+            print(f"broke {pool}:{c['job']} (was {c['owner']}); its output is still there")
+            return 0
+        if if_older_than and not is_forgotten(c, if_older_than):
+            return 3
+        if c.get("unsure") and not measure(cfg, c, final=True, alive=False):
+            print(f"dibs: can't tell what {pool}:{c['job']} left on disk, still yours",
+                  file=sys.stderr)
+            return 1
+        c["unsure"] = False
+        if not c["outputs"]:
+            drop_claim(pool, c)
+            print(f"released {pool}:{c['job']} (was {c['owner']})")
+            return 0
+        busy = [o for o in claims if o["id"] != cid and o.get("doing")]
+        for o in busy:
+            if o["doing"] == "run":
+                measure(cfg, o)  # where is it working right now?
+        near = next((o for o in busy
+                     if shares_checkout(c, [o["root"], *o.get("roots", [])])), None)
+        if near:  # it may be writing to the same folders, or deleting them
+            what = "running" if near["doing"] == "run" else "cleaning"
+            print(f"{pool}: {near['owner']} is {what} {near['job']} in the same checkout; "
+                  f"release {c['job']} when that is done", file=sys.stderr)
+            return 3
+        fd = start_doing(pool, c, "clean")
+        shared = other_outputs(claims, c)
+    try:
+        got = ask_helper(cfg, "clean", dict(c, shared=shared), timeout=900)
+    except HelperError as e:
+        got = None
+        print(f"dibs: could not clean {pool}:{c['job']}, still yours: {e}", file=sys.stderr)
+    later = (got or {}).get("later") or []  # in use right now, so still on the books
+    with ledger_lock():
+        if got is None or later:
+            c.update(doing=None, t=time.time())
+            c["outputs"] = [p for p, _ in later] or c["outputs"]
+            write_claim(pool, c)
+        else:
+            drop_claim(pool, c)
+        unlock_fd(fd)
+        os.close(fd)
+    if got is None:
+        return 1
+    if not later:
+        print(f"released {pool}:{c['job']} (was {c['owner']})")
+    for path in got.get("deleted") or []:
+        print(f"  deleted {path}")
+    for path, why in got.get("left") or []:
+        print(f"  left {path}: {why}")
+    for path, why in later:
+        print(f"{pool}: not deleted yet, release it again later: {path} ({why})", file=sys.stderr)
+    return 3 if later else 0
+
+
+def release_pool(target, owner, force):
+    """`mac` is everything of yours; `mac:android` or `mac:<id>` narrows it.
+    Someone else's claim needs its id and --force."""
+    pool, _, which = target.partition(":")
+    claims = pool_claims(pool)
+    mine = [c for c in claims if c["owner"] == owner and which in ("", c["id"], c["job"])]
+    theirs = [c for c in claims if c["owner"] != owner and which == c["id"]]
+    if theirs and not force:
+        print(f"NOT YOURS {pool}: {claim_line(theirs[0], pool_config(pool)['unit'])}\n"
+              f"(you are {owner}; use --force to break it)", file=sys.stderr)
+        return 3
+    if not mine + theirs:
+        print(f"{target}: nothing of yours")
+        return 0
+    return max((give_back(pool, c["id"], force) for c in mine + theirs), key=(0, 3, 1).index)
+
+
+def run_in_pool(a, argv):
+    """`dibs run` on a pool: measure the job while it runs; when it ends give
+    back its memory and keep what its output takes until `dibs release`."""
+    import subprocess
+    pool = a.resource.partition(":")[0]
+    cfg = pool_config(pool)  # kept, so editing resources.json can't disturb a running job
+    want = split_names([a.resource])[1][pool]["want"]
+    outer = os.environ.get("DIBS_RUN", "").partition(":")
+    if outer[0] == pool and any(c["id"] == outer[2] and c.get("doing") == "run"
+                                and is_doing(pool, c)
+                                and all(v <= c["hold"].get(k, 0) for k, v in want.items())
+                                for c in pool_claims(pool)):
+        return subprocess.call(argv)  # inside a run that already claimed enough
+    a.running = True
+    rc = cmd_claim(a)
+    if rc != 0:
+        return rc
+    c, child, rc = a.run_claim, None, 1
+    starting, stopped = False, []
+
+    def on_stop(signum, frame):
+        if starting:  # raising inside Popen would lose the command it just started
+            stopped.append(signum)
+        elif signum == signal.SIGINT:
+            raise KeyboardInterrupt
+        else:
+            _exit_on_term(signum, frame)
+
+    for name in ("SIGTERM", "SIGHUP", "SIGINT"):
+        sig = getattr(signal, name, None)
+        if sig and signal.getsignal(sig) in (signal.SIG_DFL, signal.default_int_handler):
+            signal.signal(sig, on_stop)
+    try:
+        env = ask_helper(cfg, "env", c)
+        inherit = {"pass_fds": (a.run_fd,)} if fcntl else {}
+        env = {**os.environ, **{k: str(v) for k, v in env.items()},
+               "DIBS_RUN": f"{pool}:{c['id']}"}
+        starting = True
+        child = subprocess.Popen(argv, env=env, **inherit)
+        starting = False
+        if stopped:
+            on_stop(stopped[0], None)
+        every, pause = cfg["measure_every"], 1
+        while True:
+            try:
+                rc = child.wait(timeout=min(pause, every))
+                break
+            except subprocess.TimeoutExpired:
+                pause = every  # the first look comes early, to catch short jobs
+                measure(cfg, c)
+                with ledger_lock():
+                    if claim_path(pool, c).exists():  # else someone broke it
+                        write_claim(pool, c)
+    except (HelperError, OSError) as e:
+        print(f"dibs run: {e}", file=sys.stderr)
+        rc = 127 if isinstance(e, FileNotFoundError) else 1
+    except KeyboardInterrupt:
+        rc = 130
+    finally:
+        if child and child.poll() is None:  # we were told to stop, so the job stops too
+            child.terminate()
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+        wind_down(cfg, c, rc)
+        # From here on, only free memory tells what the command left running in
+        # the background: an adb server must not keep the claim alive for days.
+        with ledger_lock():
+            kept = claim_path(pool, c).exists() and settle(pool, c)
+            unlock_fd(a.run_fd)
+            os.close(a.run_fd)
+        print(f"gave back {pool}:{c['job']}" + (
+            f"; its output stays. When you no longer need it: dibs release {pool}"
+            if kept else ""), file=sys.stderr)
+    return rc
+
+
+def amount(v, unit=""):
+    return f"{round(v, 1):g}" + (f" {unit}" if unit else "")
+
+
+def amounts(m, unit):
+    return ", ".join(f"{amount(v, unit)} {k}" for k, v in m.items())
+
+
+def pool_row(pool):
+    """Never an "owner" here: a pool is not held by one."""
+    cfg, room = pool_config(pool), Room().look(pool)
+    row = {"resource": pool, "description": cfg["description"], "unit": cfg["unit"],
+           "left": room.get("left"), "claims": room["claims"]}
+    if "error" in room:
+        row["error"] = room["error"]
+    return row
+
+
+def left_str(row):
+    if row["left"] is None:
+        return f"can't tell what is free ({row['error']})"
+    return amounts({k: max(v, 0) for k, v in row["left"].items()}, row["unit"]) + " left"
+
+
+def claim_line(c, unit):
+    state = {"run": ", running", "clean": ", being cleaned", "gone": ", died"}.get(
+        c.get("doing"), ", output kept" if c["outputs"] else "")
+    note = f' — "{c["note"]}"' if c.get("note") else ""
+    held = f", {amounts(c['hold'], unit)}" if c["hold"] else ""
+    return f"{c['owner']}: {c['job']}{held} ({age_str(c['since'])}{state}){note}"
+
+
+def pool_text(row):
+    return "\n".join([f"{row['resource']}: {left_str(row)}" + (" to claim" if row["left"] else "")]
+                     + [f"  {claim_line(c, row['unit'])}" for c in row["claims"]])
+
+
+# --- the line ----------------------------------------------------------------
+
 def write_ticket(t):
     """Atomically (re)write a waiter's ticket."""
     QUEUE.mkdir(parents=True, exist_ok=True)
@@ -334,10 +1051,12 @@ def write_ticket(t):
     return path
 
 
-def join_line(resources, owner, note, poll):
+def join_line(resources, owner, note, poll, wants=None):
     t = {"id": os.urandom(4).hex(), "owner": owner, "resources": resources,
          "note": note or None, "host": socket.gethostname().split(".")[0],
          "since": now_iso(), "t": time.time(), "poll": poll}
+    if wants:
+        t["wants"] = wants
     write_ticket(t)
     return t
 
@@ -354,6 +1073,24 @@ def heartbeat(t):
             pass  # queue dir unwritable right now; the next beat retries
     except OSError:
         pass  # e.g. Windows while a reader has it open; the next beat will do
+
+
+def keep_place(t):
+    """Heartbeat from the side: measuring or cleaning a pool can take longer
+    than a silent waiter is given. Returns a function that ends it."""
+    import threading
+    done = threading.Event()
+
+    def beat():
+        while not done.wait(STALE / 5):
+            heartbeat(t)
+    side = threading.Thread(target=beat, daemon=True)
+    side.start()
+
+    def end():
+        done.set()
+        side.join()  # or it could put the ticket back after we left
+    return end
 
 
 def leave_line(t):
@@ -382,7 +1119,12 @@ def cmd_claim(a):
 
     With --wait a blocked claim joins the line (see next_in_line) and keeps
     its place only while this process runs."""
-    resources = check_names(a.resources)
+    devices, wants = split_names(a.resources)
+    resources = sorted(devices + list(wants))
+    names = sorted(devices + [f"{p}:{w['job']}" for p, w in wants.items()])
+    if wants and not (a.owner or os.environ.get("DIBS_OWNER")):
+        raise SystemExit("dibs: a pool claim outlives this command, so it needs an owner id "
+                         "you can use again: set DIBS_OWNER or pass --owner")
     owner = a.owner or default_owner()
     group = getattr(a, "as_group", None)
     if group is None and len(resources) > 1:
@@ -392,19 +1134,34 @@ def cmd_claim(a):
     if group and group in (registry() or {}):
         raise SystemExit(f"dibs: group name {group!r} is a resource name; pick another")
     deadline = time.time() + a.timeout if a.timeout else None
-    ticket = None
+    ticket = beat = None
     tried_to_join = False  # only attempt join_line() once; never re-retry per poll
     term_installed = False
     term_prev_handler = signal.SIG_DFL
     try:
         while True:
-            why = (busy_reason(resources, owner, ticket and ticket["id"])
-                   or take_all(resources, owner, a.note, group))
+            if wants:
+                with ledger_lock():
+                    for pool in wants:
+                        tidy_pool(pool_config(pool))
+                    # Waiting is cheap: only a claim that seems to fit makes us
+                    # measure the running jobs, and then it has to fit again.
+                    for room in (Room(), Room(measure_jobs=True)):
+                        why = (busy_reason(devices, owner, ticket and ticket["id"], room)
+                               or room.why_not(wants, owner))
+                        if why:
+                            break
+                    why = why or take_pools(a, room, wants, devices, owner, group)
+            else:
+                why = (busy_reason(devices, owner, ticket and ticket["id"])
+                       or take_all(devices, owner, a.note, group))
             if why is None:
-                for r in resources:
-                    print(f"claimed {r} as {owner}")
+                # A pool job's own output stays clean, so it can be piped.
+                out = sys.stderr if getattr(a, "running", False) else sys.stdout
+                for r in names:
+                    print(f"claimed {r} as {owner}", file=out, flush=True)
                 if group:
-                    print(f"group {group}: {', '.join(resources)} "
+                    print(f"group {group}: {', '.join(names)} "
                           f"(discard with: dibs release {group})")
                 return 0
             if not a.wait:
@@ -420,16 +1177,22 @@ def cmd_claim(a):
                     signal.signal(signal.SIGTERM, _exit_on_term)
                     term_installed = True
                 try:
-                    ticket = join_line(resources, owner, a.note, a.poll)
-                    print(f"queued for {', '.join(resources)} — {why}; "
+                    ticket = join_line(resources, owner, a.note, a.poll, wants)
+                    if wants:
+                        beat = keep_place(ticket)
+                    print(f"queued for {', '.join(names)} — {why}; "
                           f"{ahead_of(ticket)} ahead", file=sys.stderr, flush=True)
                 except OSError as e:
                     print(f"not queued ({e}); waiting without a place in line",
                           file=sys.stderr, flush=True)
             elif ticket is not None:
                 heartbeat(ticket)
+            if wants and clean_forgotten(room):
+                continue
             time.sleep(a.poll)
     finally:
+        if beat:
+            beat()
         if ticket:
             leave_line(ticket)
         if term_installed:
@@ -443,6 +1206,8 @@ def resolve_targets(names):
     out = []
     for name in names:
         members = [r["resource"] for r in locks if r.get("group") == name]
+        members += [f"{pool}:{c['id']}" for pool in pool_names()
+                    for c in pool_claims(pool) if c.get("group") == name]
         if members and not any(r["resource"] == name for r in locks):
             out.extend(members)
         else:
@@ -454,6 +1219,9 @@ def cmd_release(a):
     owner = a.owner or default_owner()
     rc = 0
     for resource in resolve_targets(a.resources):
+        if pool_config(resource.partition(":")[0]):
+            rc = max(rc, release_pool(resource, owner, a.force), key=(0, 3, 1).index)
+            continue
         path = lock_path(resource)
         rec = read_lock(path)
         if rec is None:
@@ -497,7 +1265,7 @@ def xbar_safe(s):
 def cmd_status(a):
     rows = ledger_rows()
     if a.resource:
-        names = set(resolve_targets([a.resource]))
+        names = {n.partition(":")[0] for n in resolve_targets([a.resource])}
         rows = [r for r in rows if r["resource"] in names]
         if not rows:
             if a.json:
@@ -519,6 +1287,12 @@ def cmd_status(a):
         plugin = os.environ.get("SWIFTBAR_PLUGIN_PATH")  # SwiftBar sets it; xbar doesn't
         for r in rows:
             name = xbar_safe(r["resource"])
+            if "claims" in r:
+                color = "#e05d44" if r.get("waiting") or r["left"] is None else "#44a05d"
+                print(f"{name} — {xbar_safe(left_str(r))} | color={color}")
+                for c in r["claims"]:
+                    print(f"--{xbar_safe(claim_line(c, r['unit']))}")
+                continue
             if not r.get("owner"):
                 print(f"{name} — free | color=#44a05d")
                 continue
@@ -545,7 +1319,9 @@ def cmd_status(a):
         print(NO_REGISTRY, file=sys.stderr)
         return 1
     for r in rows:
-        if r.get("owner"):
+        if "claims" in r:
+            print(pool_text(r))
+        elif r.get("owner"):
             print(holder_line(r["resource"], r))
         else:
             desc = f"  ({r['description']})" if r.get("description") else ""
@@ -556,6 +1332,9 @@ def cmd_status(a):
 
 
 def cmd_wait(a):
+    for name in a.resources:
+        if pool_config(name.partition(":")[0]):
+            raise SystemExit(f"dibs: wait is for single things; use: dibs claim --wait {name}")
     deadline = time.time() + a.timeout if a.timeout else None
     while True:
         resources = resolve_targets(a.resources)
@@ -590,6 +1369,8 @@ def cmd_run(a):
               file=sys.stderr)
         return 1
     a.resources = [a.resource]
+    if pool_config(a.resource.partition(":")[0]):
+        return run_in_pool(a, argv)
     # Fix the owner now so the `finally` below compares against the same
     # value we claimed with. Recomputing default_owner() there would embed
     # whatever our *current* parent pid is, which can differ from claim
@@ -631,7 +1412,9 @@ def cmd_watch(a):
             if not rows:
                 print("  " + NO_REGISTRY)
             for r in rows:
-                if r.get("owner"):
+                if "claims" in r:
+                    print("  📦 " + pool_text(r).replace("\n", "\n  "))
+                elif r.get("owner"):
                     print("  🔴 " + holder_line(r["resource"], r))
                 else:
                     print(f"  🟢 {r['resource']}: free")
@@ -701,7 +1484,15 @@ def main():
     sp.add_argument("--poll", type=int, default=2)
     sp.set_defaults(fn=cmd_watch)
 
-    a = p.parse_args()
+    # Split `run` at the first -- ourselves: argparse drops it, and then a
+    # command with a -- of its own gets cut in the wrong place.
+    args, command = sys.argv[1:], []
+    if args[:1] == ["run"] and "--" in args:
+        i = args.index("--")
+        args, command = args[:i], args[i:]
+    a = p.parse_args(args)
+    if command:
+        a.argv += command
     sys.exit(a.fn(a))
 
 

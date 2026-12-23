@@ -119,6 +119,58 @@ Your place lasts only while the wait is running: time out, Ctrl-C, or get
 killed and you're out of line (a retry starts at the back). `dibs status`
 shows the line under each resource; `--json` rows gain a `waiting` list.
 
+### Pools: claim an amount
+
+Some things aren't held by one person but used up a bit at a time: a machine's
+memory and disk, a GPU's memory. Define those as a pool:
+
+```json
+{
+  "mac": {
+    "description": "this Mac's memory and disk",
+    "helper": "~/.dibs/mac-room.py",
+    "unit": "GB",
+    "reserve": {"mem": 6, "disk": 10},
+    "keep": ["disk"],
+    "jobs": {"android": {"mem": 14, "disk": 5}}
+  }
+}
+```
+
+```sh
+dibs run --wait mac:android -- ./gradlew assembleDebug   # a job from the list
+dibs claim --wait phone-a mac:mem=4,disk=2               # or amounts, with a device
+dibs release mac                                         # done with the output: delete it
+```
+
+What is left is what is free right now, minus `reserve`, minus what earlier
+claims asked for but don't use yet. Checking and claiming happen under one
+lock, so claims made at the same moment can't add up to more than is there.
+The oldest waiter has first call on whatever it is short of; a smaller job may
+pass if it needs none of that.
+
+While `dibs run` runs, it measures the job. When the job ends, it gives back
+everything except the kinds in `keep`, which its output still takes, until you
+release the claim. If the job or the machine dies, its share comes back by
+itself. A claim that nothing runs on lapses after 15 minutes, and output
+nobody used for `forget_after_hours` (24) is cleaned when someone waits for
+that room. Real peaks are logged in `~/.dibs/pools/<pool>.log.jsonl`, so you
+can correct the job sizes.
+
+The helper is a program you write; it knows the machine, `dibs` doesn't. It
+gets the claim as JSON on stdin and answers in JSON:
+
+| call | answer |
+|---|---|
+| `free` | `{"mem": 19.3, "disk": 27.0}`: free right now |
+| `env` | environment variables for the job |
+| `used` | `{"used": {"mem": 9.1, "disk": 3.2}, "outputs": ["/…/build"]}`; add `roots` for the folders it works in; `seen`, if you add it, comes back next time. In the last call `final` is true, `ended` says when the job ended and `shared` lists other claims' output |
+| `stop` | `{}` after stopping helpers the job left behind |
+| `clean` | `{"deleted": ["/…"], "left": [["/…", "why"]]}`; `shared` lists output other claims still use. Put what is in use right now in `later`, like `left`: the claim stays so it can be released again |
+
+If the helper fails, nothing is granted. A pool claim needs `DIBS_OWNER` or
+`--owner`, since it outlives the command that made it.
+
 ## For AI agents
 
 `skills/dibs/` is a drop-in skill for Claude Code (and reads fine as an
