@@ -30,6 +30,8 @@ if verb == "clean":
     state["free"]["disk"] += state.get("cleaned", 0)
     (here / "state.json").write_text(json.dumps(state))
 OUT = str(here / "build")
+if state.get("vanish") == verb and (here / "build").exists():
+    (here / "build").rmdir()
 if verb == "clean" and state.get("later"):
     print(json.dumps({"deleted": [], "left": [], "later": [[OUT, "in use by java"]]}))
     sys.exit()
@@ -195,6 +197,20 @@ class PoolTest(unittest.TestCase):
         self.assertEqual(self.claims(), [])
         self.state(free={"mem": 27, "disk": 30})
         self.assertTrue(self.running("a"))
+
+    def test_output_deleted_right_before_the_claim_no_longer_counts(self):
+        self.state(have={"disk": 18}, had=[self.out], free={"mem": 27, "disk": 18},
+                   vanish="free")  # after dibs looked for it, before it claims
+        r = self.dibs("run", "mac:out", "--", *OK, owner="a")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("(needs 20, 8 left)", r.stderr)
+
+    def test_output_counts_only_with_its_folders(self):
+        for had in ([], [str(self.dir / "nowhere")], [5], None):
+            with self.subTest(had=had):
+                self.state(have={"disk": 18}, had=had, free={"mem": 27, "disk": 18})
+                r = self.dibs("run", "mac:out", "--", *OK, owner="a")
+                self.assertIn("(needs 20, 8 left)", r.stderr)
 
     def test_waiter_ahead_counts_what_it_has(self):
         self.state(have={"disk": 18}, had=[self.out], free={"mem": 27, "disk": 14})

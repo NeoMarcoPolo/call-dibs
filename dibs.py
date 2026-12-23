@@ -681,8 +681,13 @@ def find_old_output(wants, argv):
             except HelperError:
                 pass  # this is optional for a helper
         known = (isinstance(have, dict) and all(is_amount(v) for v in have.values())
-                 and isinstance(had, list))
+                 and isinstance(had, list) and had
+                 and all(isinstance(p, str) for p in had) and all_there(had))
         w["have"], w["had"] = (only(have, cfg["keep"]), had) if known else ({}, [])
+
+
+def all_there(paths):
+    return all(os.path.exists(p) for p in paths)
 
 
 def in_all(w):
@@ -1190,9 +1195,10 @@ def cmd_claim(a):
                                or room.why_not(wants, owner))
                         if why:
                             break
-                    # Someone may have deleted the old output while we waited.
-                    look_again = not (why or just_looked) and any(w.get("had")
-                                                                  for w in wants.values())
+                    # Someone may have deleted the old output since we looked.
+                    had = [p for w in wants.values() for p in w.get("had") or []]
+                    look_again = bool(not why and had
+                                      and not (just_looked and all_there(had)))
                     if not look_again:
                         why = why or take_pools(a, room, wants, devices, owner, group)
             else:
