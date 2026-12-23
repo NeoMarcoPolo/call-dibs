@@ -351,9 +351,8 @@ def next_in_line(resources, owner, me=None, room=None):
     elsewhere reserves nothing. Without a ticket (`me`) a claim stands at
     the back of the line. Tickets never block their own owner.
 
-    `room` collects what the waiters ahead do to each pool: one that fits
-    has its amounts set aside, one that doesn't gets first call on what it
-    is short of."""
+    `room` is what is left in each pool: a waiter ahead that fits has its
+    amounts set aside, one that doesn't fit just waits."""
     room = room or Room()
     taken = {rec["resource"]: rec.get("owner") for rec in current_locks()}
     for t in live_tickets():
@@ -715,7 +714,7 @@ class Room:
         self.short = {}  # pool -> kinds the claim itself is short of
 
     def look(self, pool):
-        """{"left", "claims", "first"}, or {"error"} when nobody can tell."""
+        """{"left", "claims"}, or {"error"} when nobody can tell."""
         if pool not in self.pools:
             cfg = pool_config(pool)
             claims = counted_claims(pool, cfg["keep"] if cfg else [])
@@ -735,7 +734,7 @@ class Room:
                     raise HelperError(f"free: no number for {', '.join(cfg['reserve'])}")
                 left = {k: free[k] - r - sum(unused(c, k) for c in claims)
                         for k, r in cfg["reserve"].items()}
-                self.pools[pool] = {"left": left, "claims": claims, "first": {}}
+                self.pools[pool] = {"left": left, "claims": claims}
             except HelperError as e:
                 self.pools[pool] = {"error": str(e), "claims": claims}
         return self.pools[pool]
@@ -765,15 +764,7 @@ class Room:
             if "error" in self.look(pool):
                 return False
             extras[pool] = self.extra(pool, w, t["owner"])
-        if any(self.look(pool)["first"].get(k, t)["owner"] != t["owner"]
-               for pool, e in extras.items() for k in e):
-            return False  # someone older has first call on that, so it can't go yet
-        short = {pool: m for pool, e in extras.items() if (m := self.missing(pool, e))}
-        if short:
-            if not mine and all(self.could_fit(p, extras[p]) for p in short):
-                for pool, kinds in short.items():
-                    for k in kinds:
-                        self.look(pool)["first"].setdefault(k, t)
+        if any(self.missing(pool, e) for pool, e in extras.items()):
             return False
         if not mine:
             for pool, e in extras.items():
@@ -795,17 +786,11 @@ class Room:
             missing = self.missing(pool, extra)
             if missing and self.could_fit(pool, extra):
                 self.short[pool] = missing
-            for k, v in extra.items():
-                left = max(p["left"].get(k, 0), 0)
-                if k in missing:
-                    there = (w.get("have") or {}).get(k)
-                    why.append(f"{pool}: {amount(v - left, unit)} {k} short "
-                               f"(needs {amount(v)}, {amount(left)} left"
-                               + (f"; {amount(there)} is there already)" if there else ")"))
-                elif k in p["first"]:
-                    t = p["first"][k]
-                    why.append(f"{pool}: {k} goes first to {t['owner']} "
-                               f"(waiting {age_str(t['since'])})")
+            for k in missing:
+                left, there = max(p["left"].get(k, 0), 0), (w.get("have") or {}).get(k)
+                why.append(f"{pool}: {amount(extra[k] - left, unit)} {k} short "
+                           f"(needs {amount(extra[k])}, {amount(left)} left"
+                           + (f"; {amount(there)} is there already)" if there else ")"))
         return "; ".join(why) or None
 
 

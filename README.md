@@ -151,8 +151,9 @@ lists the last ones, so the next estimate is better.
 What is left is what is free right now, minus `reserve`, minus what earlier
 claims asked for but don't use yet. Checking and claiming happen under one
 lock, so claims made at the same moment can't add up to more than is there.
-The oldest waiter has first call on whatever it is short of; a smaller job may
-pass if it needs none of that.
+
+One rule for the line: if everything a job asks for is there, it starts, the
+oldest first. If not, it keeps waiting.
 
 `dibs run` also asks the helper what earlier runs of the same command left on
 disk. The job writes over that, so it only claims the rest of the estimate, and

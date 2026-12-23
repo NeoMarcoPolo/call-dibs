@@ -339,35 +339,25 @@ class PoolTest(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn("next in line is a", r.stderr)
 
-    def test_front_of_the_line_has_first_call_on_what_it_is_short_of(self):
-        self.dibs("claim", "mac:mem=14,disk=5", owner="x")  # leaves 7 mem
-        self.waiter("mac:mem=14,disk=5", owner="a")
+    def test_job_starts_if_all_it_asks_for_is_there_else_it_waits(self):
+        self.dibs("claim", "mac:mem=14,disk=5", owner="x")  # leaves 7 mem, 25 disk
+        a = self.waiter("mac:mem=14,disk=5", owner="a")
         self.assertTrue(self.wait_for(lambda: len(self.tickets()) == 1))
-        r = self.dibs("claim", "mac:mem=5", owner="b")
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("mem goes first to a", r.stderr)
+        b = self.waiter("gpu", "mac:mem=5", owner="b")
+        self.assertEqual(b.wait(timeout=10), 0)
+        self.assertEqual(self.dibs("claim", "mac:mem=2,disk=20", owner="c").returncode, 0)
+        self.assertIsNone(a.poll())
+        self.dibs("release", "mac", owner="c")
+        self.dibs("release", "mac", owner="x")
+        self.assertEqual(a.wait(timeout=10), 0)
 
-    def test_job_that_needs_none_of_it_can_pass(self):
-        self.dibs("claim", "mac:disk=25", owner="x")  # leaves 5 disk
-        self.waiter("mac:mem=1,disk=20", owner="a")
+    def test_oldest_goes_first_if_both_fit(self):
+        self.dibs("claim", "mac:mem=14", owner="x")
+        self.spawn("claim", "mac:mem=14", "--wait", "--poll", "60", owner="a")
         self.assertTrue(self.wait_for(lambda: len(self.tickets()) == 1))
-        self.assertEqual(self.dibs("claim", "mac:mem=5", owner="b").returncode, 0)
-
-    def test_waiter_behind_someone_with_first_call_reserves_no_device(self):
-        self.dibs("claim", "mac:mem=14,disk=5", owner="x")
-        self.waiter("mac:mem=14,disk=5", owner="a")
-        self.assertTrue(self.wait_for(lambda: len(self.tickets()) == 1))
-        self.waiter("gpu", "mac:mem=5", owner="b")  # fits, but mem goes first to a
-        self.assertTrue(self.wait_for(lambda: len(self.tickets()) == 2))
-        self.assertEqual(self.dibs("claim", "gpu", owner="c").returncode, 0)
-
-    def test_second_in_line_reserves_nothing_either(self):
-        self.dibs("claim", "mac:mem=14,disk=25", owner="x")  # leaves 7 mem, 5 disk
-        self.waiter("mac:mem=14,disk=5", owner="a")  # short of mem
-        self.assertTrue(self.wait_for(lambda: len(self.tickets()) == 1))
-        self.waiter("mac:mem=1,disk=20", owner="b")  # needs mem too, and short of disk
-        self.assertTrue(self.wait_for(lambda: len(self.tickets()) == 2))
-        self.assertEqual(self.dibs("claim", "mac:disk=2", owner="c").returncode, 0)
+        self.dibs("release", "mac", owner="x")  # 21 left, and a hasn't noticed yet
+        self.assertEqual(self.dibs("claim", "mac:mem=8", owner="b").returncode, 2)
+        self.assertEqual(self.dibs("claim", "mac:mem=7", owner="b").returncode, 0)
 
     def test_place_in_line_survives_a_slow_ledger(self):
         self.dibs("claim", "mac:mem=14,disk=5", owner="x")
@@ -382,11 +372,6 @@ with d.ledger_lock(): time.sleep(11)"""], env=self.env("z"))
         time.sleep(9)
         self.assertLess(time.time() - ticket.stat().st_mtime, 7)
         hold.wait()
-
-    def test_waiter_nobody_can_make_room_for_does_not_stop_the_line(self):
-        self.waiter("mac:mem=40", owner="a")  # more than all claims could give back
-        self.assertTrue(self.wait_for(lambda: len(self.tickets()) == 1))
-        self.assertEqual(self.dibs("claim", "mac:mem=5", owner="b").returncode, 0)
 
     def test_holder_can_rebuild_behind_a_job_that_waits_for_disk(self):
         self.state(outputs=[self.out], used={"mem": 0, "disk": 20},
