@@ -413,7 +413,8 @@ def busy_reason(resources, owner, me=None, room=None):
 
 def take_all(resources, owner, note, group, claims=None):
     """Take every resource or none. Returns None, or why not. `claims` are the pool
-    claims these devices belong to from now on, see devices_of."""
+    claims these devices belong to from now on, see devices_of, and so do the devices
+    of the `dibs run` around this command."""
     got = []
     for r in resources:
         res = try_claim_one(r, owner, note, group)
@@ -423,7 +424,7 @@ def take_all(resources, owner, note, group, claims=None):
             for g in got:  # roll back this call's partial set
                 unlink_lock(lock_path(g))
             return holder_line(r, res)
-    for r in resources if claims else ():
+    for r in [*resources, *run_devices()] if claims else ():
         rec = read_lock(lock_path(r))
         if rec and rec.get("owner") == owner:
             rewrite_lock(lock_path(r), {**rec, "with": claims})
@@ -902,10 +903,10 @@ def measure(cfg, c, final=False, alive=True):
 
 
 def devices_of(pool, c, others=False):
-    """The devices claimed together with this claim, or from inside its job. What they take
-    is part of what it asked for: a simulator's memory, say. One claimed apart is not, as
-    nobody can tell whether an amount was meant to cover it. With `others`: the devices
-    that belong to other claims in that way."""
+    """The devices claimed together with this claim, from inside its job, or by a
+    `dibs run <device>` around it. What they take is part of what it asked for: a simulator's
+    memory, say. One claimed apart is not, as nobody can tell whether an amount was meant to
+    cover it. With `others`: the devices that belong to other claims in that way."""
     names = [rec["resource"] for rec in current_locks()
              if rec.get("with") and (f"{pool}:{c['id']}" in rec["with"]) != others]
     try:
@@ -932,6 +933,12 @@ def look_at_devices(cfg, c):
         return False
     c["looked"] = time.time()
     return measure(cfg, c)
+
+
+def run_devices():
+    """The devices of every `dibs run <device>` around this command, if still on that claim."""
+    around = os.environ.get("DIBS_RUN_DEVICES", "").split()
+    return [r["resource"] for r in current_locks() if f"{r['resource']}@{r.get('since')}" in around]
 
 
 def outer_run():
@@ -1761,7 +1768,10 @@ def cmd_run(a):
         return rc
     rc = 1
     try:
-        rc = subprocess.call(argv)
+        since = (read_lock(lock_path(a.resource)) or {}).get("since")
+        around = os.environ.get("DIBS_RUN_DEVICES", "")
+        rc = subprocess.call(argv, env={
+            **os.environ, "DIBS_RUN_DEVICES": f"{around} {a.resource}@{since}".strip()})
     finally:
         # The command may have run long enough for someone to force-release
         # and re-claim this resource; only drop the lock if it's still ours.

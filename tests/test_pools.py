@@ -349,6 +349,40 @@ class PoolTest(unittest.TestCase):
         self.inside("claim", "gpu")
         self.assertTrue(self.wait_for(lambda: self.left()["mem"] == 20))
 
+    def around(self, *devices, owner="a", **env):
+        """`dibs run` on these devices, one in the other, and in the last one a 5 GB job."""
+        cmd = ("run", "mac:mem=5", "--", sys.executable, "-c", "import time; time.sleep(8)")
+        for d in reversed(devices):
+            cmd = ("run", d, "--", sys.executable, "-c", "import os, subprocess, sys; subprocess"
+                   f".run([sys.executable, {DIBS!r}, *{list(cmd)!r}], "
+                   f"env={{**os.environ, **{env!r}}})")
+        p = self.spawn(*cmd, owner=owner)
+        self.addCleanup(lambda: p.poll() is None and (p.terminate(), p.wait(timeout=15)))
+
+    def test_job_inside_a_run_on_a_device_includes_the_device(self):
+        """The usual shape of a script: hold the simulator, and in it ask for its memory."""
+        self.state(device_mem=1)
+        self.around("gpu", "phone")
+        self.assertTrue(self.wait_for(lambda: self.left()["mem"] == 20 - 5 + 3))
+        self.assertEqual(self.holders(), {"gpu": "a", "phone": "a"})
+
+    def test_someone_elses_job_inside_a_run_on_a_device_does_not_include_it(self):
+        self.state(device_mem=4)
+        self.around("gpu", DIBS_OWNER="b")
+        self.assertTrue(self.wait_for(lambda: self.claims()))
+        time.sleep(1.5)
+        self.assertEqual((self.holders(), self.left()["mem"]), ({"gpu": "a"}, 16))
+
+    def test_leftover_of_an_ended_run_does_not_include_a_device_claimed_later(self):
+        self.state(device_mem=4)
+        old = self.dibs("run", "gpu", "--", sys.executable, "-c", "import os; print(os.environ["
+                        "'DIBS_RUN_DEVICES'])", owner="a").stdout.strip().splitlines()[-1]
+        self.assertIn("gpu", old)
+        time.sleep(1.1)
+        self.dibs("claim", "gpu", owner="a")
+        self.dibs("claim", "mac:mem=5", owner="a", DIBS_RUN_DEVICES=old)
+        self.assertEqual(self.left()["mem"], 16)
+
     def test_device_claimed_apart_is_no_part_of_a_claim(self):
         self.state(device_mem=4)
         self.dibs("claim", "gpu", owner="a")

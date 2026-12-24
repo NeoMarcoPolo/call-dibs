@@ -202,9 +202,9 @@ itself. A claim that nothing runs on lapses after 15 minutes, and output
 nobody used for `forget_after_hours` (24) is cleaned when someone waits for
 that room.
 
-Claim a device in the same command as an amount, or from inside the job, and what
-the device takes (a simulator's memory, say) is part of that amount. So estimate
-for both together.
+Claim a device in the same command as an amount, or from inside the job, or run the
+job inside `dibs run <device>`, and what the device takes (a simulator's memory, say)
+is part of that amount. So estimate for both together.
 
 The helper is a program you write; it knows the machine, `dibs` doesn't. It
 gets the claim as JSON on stdin and answers in JSON:
