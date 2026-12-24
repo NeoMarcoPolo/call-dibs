@@ -202,6 +202,10 @@ itself. A claim that nothing runs on lapses after 15 minutes, and output
 nobody used for `forget_after_hours` (24) is cleaned when someone waits for
 that room.
 
+Claim a device in the same command as an amount, or from inside the job, and what
+the device takes (a simulator's memory, say) is part of that amount. So estimate
+for both together.
+
 The helper is a program you write; it knows the machine, `dibs` doesn't. It
 gets the claim as JSON on stdin and answers in JSON:
 
@@ -210,7 +214,7 @@ gets the claim as JSON on stdin and answers in JSON:
 | `free` | `{"mem": 19.3, "disk": 27.0}`: free right now |
 | `env` | environment variables for the job |
 | `have` | optional: `{"have": {"disk": 11.3}, "had": ["/…/build"]}`, the old output the command in `argv` (run in `cwd`) will write over. Leave it out and every job claims its whole estimate. `had` comes back in later calls: count it in `used`, never delete it in `clean` |
-| `used` | `{"used": {"mem": 9.1, "disk": 3.2}, "outputs": ["/…/build"]}`; add `roots` for the folders it works in; `seen`, if you add it, comes back next time. In the last call `final` is true, `ended` says when the job ended and `shared` lists other claims' output |
+| `used` | `{"used": {"mem": 9.1, "disk": 3.2}, "outputs": ["/…/build"]}`; count the claim's `devices` (`[{"name", "kind", "id"}]`) in `used`, also when `doing` isn't `"run"` and there is no job, and leave out `other_devices`, which belong to another claim; add `roots` for the folders it works in; `seen`, if you add it, comes back next time. In the last call `final` is true, `ended` says when the job ended and `shared` lists other claims' output |
 | `stop` | `{}` after stopping helpers the job left behind |
 | `clean` | `{"deleted": ["/…"], "left": [["/…", "why"]]}`; `shared` lists output other claims still use. Put what is in use right now in `later`, like `left`: the claim stays so it can be released again |
 

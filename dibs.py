@@ -293,11 +293,15 @@ def try_claim_one(resource, owner, note, group=None):
                 continue  # holder released between our create and read; retry
             if cur.get("owner") == owner:
                 if note and note != cur.get("note"):
-                    tmp = path.with_name(path.name + f".tmp-{os.getpid()}")
-                    tmp.write_text(json.dumps(dict(cur, note=note), indent=2))
-                    os.replace(tmp, path)
+                    rewrite_lock(path, dict(cur, note=note))
                 return "yours"
             return cur
+
+
+def rewrite_lock(path, rec):
+    tmp = path.with_name(path.name + f".tmp-{os.getpid()}")
+    tmp.write_text(json.dumps(rec, indent=2))
+    os.replace(tmp, path)
 
 
 def current_locks():
@@ -407,8 +411,9 @@ def busy_reason(resources, owner, me=None, room=None):
             f"(waiting {age_str(t['since'])}){note}")
 
 
-def take_all(resources, owner, note, group):
-    """Take every resource or none. Returns None, or why not."""
+def take_all(resources, owner, note, group, claims=None):
+    """Take every resource or none. Returns None, or why not. `claims` are the pool
+    claims these devices belong to from now on, see devices_of."""
     got = []
     for r in resources:
         res = try_claim_one(r, owner, note, group)
@@ -418,6 +423,10 @@ def take_all(resources, owner, note, group):
             for g in got:  # roll back this call's partial set
                 unlink_lock(lock_path(g))
             return holder_line(r, res)
+    for r in resources if claims else ():
+        rec = read_lock(lock_path(r))
+        if rec and rec.get("owner") == owner:
+            rewrite_lock(lock_path(r), {**rec, "with": claims})
     return None
 
 
@@ -794,6 +803,8 @@ def tidy_pool(cfg):
         elif lapsed(c) and kept(c, cfg["keep"]) != c["hold"]:
             c["hold"] = kept(c, cfg["keep"])
             write_claim(pool, c)
+        elif look_at_devices(cfg, c):
+            write_claim(pool, c)
     return pool_claims(pool)
 
 
@@ -867,7 +878,8 @@ def measure(cfg, c, final=False, alive=True):
     """Ask what the job really uses. No answer keeps the last numbers, which
     makes the job look bigger than it is, never smaller. The last look may
     take longer: it is the one that has to find all the output."""
-    ask = dict(c, final=final)
+    ask = dict(c, final=final, devices=devices_of(cfg["pool"], c),
+               other_devices=devices_of(cfg["pool"], c, others=True))
     if final:
         ask["shared"] = other_outputs(pool_claims(cfg["pool"]), c)
     if not alive:
@@ -887,6 +899,48 @@ def measure(cfg, c, final=False, alive=True):
     if "seen" in got:
         c["seen"] = got["seen"]  # the helper's own notes, handed back next time
     return True
+
+
+def devices_of(pool, c, others=False):
+    """The devices claimed together with this claim, or from inside its job. What they take
+    is part of what it asked for: a simulator's memory, say. One claimed apart is not, as
+    nobody can tell whether an amount was meant to cover it. With `others`: the devices
+    that belong to other claims in that way."""
+    names = [rec["resource"] for rec in current_locks()
+             if rec.get("with") and (f"{pool}:{c['id']}" in rec["with"]) != others]
+    try:
+        known = json.loads(DEVICES.read_text()) if names else {}
+    except (OSError, ValueError):
+        known = {}
+    return [{**known.get(name, {}), "name": name} for name in names]
+
+
+def only_has_devices(cfg, c):
+    return bool(not c.get("doing") and set(c["hold"]) - set(cfg["keep"])
+                and devices_of(cfg["pool"], c))
+
+
+def look_at_devices(cfg, c):
+    """A job writes down what it uses. For a claim with a device but no job, whoever comes
+    by does that, now and then. True if there is something to write."""
+    if not only_has_devices(cfg, c):
+        if not c.pop("looked", None):
+            return False
+        c["used"] = only(c["used"], cfg["keep"])  # it had one until just now
+        return True
+    if time.time() - c.get("looked", 0) < cfg["measure_every"]:
+        return False
+    c["looked"] = time.time()
+    return measure(cfg, c)
+
+
+def outer_run():
+    """The pool and claim of the `dibs run` this command was started by, or two Nones."""
+    pool, _, claim_id = os.environ.get("DIBS_RUN", "").partition(":")
+    for c in pool_claims(pool) if pool in pool_names() else ():
+        if c["id"] == claim_id and c.get("doing") == "run" and is_doing(pool, c):
+            return pool, c
+    return None, None
 
 
 def other_outputs(claims, c):
@@ -959,7 +1013,10 @@ class Room:
                 # What a job used a moment ago may be free by now and still be
                 # its own. So before granting anything, look at the jobs before
                 # and after, and count the lower number.
-                jobs = [c for c in claims if self.measure_jobs and c.get("doing") == "run"]
+                for c in claims:
+                    look_at_devices(cfg, c)
+                jobs = [c for c in claims if self.measure_jobs
+                        and (c.get("doing") == "run" or only_has_devices(cfg, c))]
                 before = [dict(c["used"]) if measure(cfg, c) else {} for c in jobs]
                 free = ask_helper(cfg, "free")
                 for c, was in zip(jobs, before):
@@ -976,8 +1033,9 @@ class Room:
 
     def extra(self, pool, w, owner):
         """What this claim needs on top of what is there or its owner already holds for it."""
-        c = reusable(self.look(pool)["claims"], owner, w)
-        extra = {k: v - already(w, c).get(k, 0) - (unused(c, k) if c else 0)
+        c, keep = reusable(self.look(pool)["claims"], owner, w), pool_config(pool)["keep"]
+        extra = {k: v - (max(c["hold"].get(k, 0), c["used"].get(k, 0)) if c and k not in keep
+                         else already(w, c).get(k, 0) + (unused(c, k) if c else 0))
                  for k, v in in_all(w, c).items()}
         return {k: v for k, v in extra.items() if v > 0}
 
@@ -1066,8 +1124,10 @@ def take_pools(a, room, wants, devices, owner, group):
                       "used": {}, "outputs": [], "last_used": None, "group": None, "note": None}
             undo.append((pool, before, c))
             c.pop("ended", None)
+            c.pop("looked", None)
             c.update(roots=[], job=w["job"], root=w["root"], want=w["want"], hold=in_all(w, before),
-                     used=dict(already(w, before)), have=w.get("have") or {},
+                     used=only(already(w, before), pool_config(pool)["keep"]),
+                     have=w.get("have") or {},
                      had=w.get("had") or [], peak={},
                      t=time.time(), note=a.note or c["note"], group=group or c["group"],
                      host=socket.gethostname().split(".")[0], doing=None)
@@ -1076,7 +1136,7 @@ def take_pools(a, room, wants, devices, owner, group):
                 a.run_fd, a.run_claim = start_doing(pool, c, "run"), c
             else:
                 write_claim(pool, c)
-        why = take_all(devices, owner, a.note, group)
+        why = take_all(devices, owner, a.note, group, [f"{pool}:{c['id']}" for pool, _, c in undo])
         done = why is None
         return why
     finally:
@@ -1200,11 +1260,8 @@ def run_in_pool(a, argv):
     pool = a.resource.partition(":")[0]
     cfg = pool_config(pool)  # kept, so editing resources.json can't disturb a running job
     want = split_names([a.resource])[1][pool]["want"]
-    outer = os.environ.get("DIBS_RUN", "").partition(":")
-    if outer[0] == pool and any(c["id"] == outer[2] and c.get("doing") == "run"
-                                and is_doing(pool, c)
-                                and all(v <= c["hold"].get(k, 0) for k, v in want.items())
-                                for c in pool_claims(pool)):
+    outer, c = outer_run()
+    if outer == pool and all(v <= c["hold"].get(k, 0) for k, v in want.items()):
         return subprocess.call(argv)  # inside a run that already claimed enough
     a.running, a.pool_argv = True, argv
     rc = cmd_claim(a)
@@ -1437,8 +1494,10 @@ def cmd_claim(a):
                     if not look_again:
                         why = why or take_pools(a, room, wants, devices, owner, group)
             else:
+                pool, c = outer_run()
+                around = [f"{pool}:{c['id']}"] if c and c["owner"] == owner else None
                 why = (busy_reason(devices, owner, ticket and ticket["id"])
-                       or take_all(devices, owner, a.note, group))
+                       or take_all(devices, owner, a.note, group, around))
             just_looked = look_again
             if look_again:
                 find_old_output(wants, argv)

@@ -21,7 +21,11 @@ claim = json.load(sys.stdin)
 state = json.loads((here / "state.json").read_text())
 with open(here / "calls.log", "a") as f:
     f.write(json.dumps([verb, claim.get("id"), claim.get("shared"),
-                        claim.get("final"), claim.get("pid"), claim.get("ended")]) + "\\n")
+                        claim.get("final"), claim.get("pid"), claim.get("ended"),
+                        [d["name"] for d in claim.get("other_devices", [])]]) + "\\n")
+used = dict(state.get("used", {}))
+if claim.get("devices"):  # each takes this much memory
+    used["mem"] = used.get("mem", 0) + state.get("device_mem", 0) * len(claim["devices"])
 if state.get("hang") == verb:
     time.sleep(8)
 if state.get("broken") == verb:
@@ -36,7 +40,7 @@ if verb == "clean" and state.get("later"):
     print(json.dumps({"deleted": [], "left": [], "later": [[OUT, "in use by java"]]}))
     sys.exit()
 print(json.dumps({"free": state["free"], "env": {"JOB_ENV": claim.get("id")},
-                  "used": {"used": state.get("used", {}), "outputs": state.get("outputs", [])},
+                  "used": {"used": used, "outputs": state.get("outputs", [])},
                   "have": {"have": state.get("have", {}), "had": state.get("had", [])},
                   "stop": {}, "clean": {"deleted": [OUT], "left": []}}[verb]))
 '''
@@ -332,6 +336,70 @@ class PoolTest(unittest.TestCase):
         self.dibs("claim", "gpu", owner="b")
         self.assertEqual(self.dibs("claim", "gpu", "mac:mem=14,disk=5", owner="a").returncode, 2)
         self.assertEqual(self.claims(), [])
+
+    # 27 GB free - 6 kept back - 1 the claim may still take
+    def test_what_its_device_takes_is_part_of_the_claim(self):
+        self.state(device_mem=4)
+        self.dibs("claim", "gpu", "mac:mem=5", owner="a")
+        self.assertEqual(self.left()["mem"], 20)
+        self.assertEqual(self.dibs("claim", "mac:mem=20", owner="b").returncode, 0)
+
+    def test_device_claimed_inside_a_job_is_part_of_its_claim(self):
+        self.state(device_mem=4)
+        self.inside("claim", "gpu")
+        self.assertTrue(self.wait_for(lambda: self.left()["mem"] == 20))
+
+    def test_device_claimed_apart_is_no_part_of_a_claim(self):
+        self.state(device_mem=4)
+        self.dibs("claim", "gpu", owner="a")
+        self.dibs("claim", "mac:mem=5", owner="a")
+        self.assertEqual(self.left()["mem"], 16)
+        self.dibs("claim", "gpu", "mac:mem=5", owner="a")  # now together
+        self.assertEqual((len(self.claims()), self.left()["mem"]), (1, 20))
+
+    def test_run_goes_on_with_a_claim_whose_device_is_running(self):
+        self.dibs("claim", "gpu", "mac:mem=14", owner="a")
+        self.state(device_mem=10, free={"mem": 11, "disk": 40})
+        r = self.dibs("run", "mac:mem=14", "--", *OK, owner="a")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_released_device_no_longer_counts(self):
+        self.state(device_mem=4, used={"disk": 2}, outputs=[self.out])
+        self.dibs("claim", "gpu", "mac:mem=5", owner="a")
+        self.edit(outputs=[self.out], used={"disk": 2})
+        self.dibs("claim", "mac:mem=5", owner="a")
+        self.assertEqual((len(self.claims()), self.left()["mem"]), (1, 20))
+        self.dibs("release", "gpu", owner="a")
+        self.assertEqual(self.left()["mem"], 16)
+
+    def inside(self, *args, **env):
+        """A job of a's that calls dibs with these arguments and then goes on."""
+        self.run_job("mem=5", sys.executable, "-c", "import os, subprocess, sys, time; subprocess"
+                     f".run([sys.executable, {DIBS!r}, *{args!r}], env={{**os.environ, **{env!r}}});"
+                     "time.sleep(30)", owner="a")
+        self.assertTrue(self.wait_for(lambda: "gpu" in self.holders()))
+
+    def test_device_counts_for_one_claim_only(self):
+        """The job started it, so it is in the job's family, but it was claimed with another."""
+        self.inside("claim", "gpu", "mac:mem=3")
+        job, = (c["id"] for c in self.claims() if c.get("doing") == "run")
+        self.assertTrue(self.wait_for(lambda: self.calls("used")[-1][1] == job
+                                      and self.calls("used")[-1][6] == ["gpu"]))
+
+    def test_device_someone_else_claims_inside_a_job_is_no_part_of_it(self):
+        self.state(device_mem=4)
+        self.inside("claim", "gpu", DIBS_OWNER="b")
+        time.sleep(1)
+        self.assertEqual((self.holders(), self.left()["mem"]), ({"gpu": "b"}, 16))
+
+    def test_waiters_share_one_look_at_a_device(self):
+        self.pool(reserve={"mem": 6, "disk": 10}, measure_every=60)
+        self.state(device_mem=4)
+        self.dibs("claim", "gpu", "mac:mem=5", owner="a")
+        for owner in "bcd":
+            r = self.dibs("claim", "mac:mem=21", owner=owner)
+            self.assertIn("needs 21, 20 left", r.stderr)
+        self.assertEqual(len(self.calls("used")), 1)
 
     def test_waiter_that_fits_is_next_for_its_device(self):
         self.dibs("claim", "gpu", owner="x")
