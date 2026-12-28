@@ -44,6 +44,7 @@ it (see README, "Pools"):
 Exit codes:  0 ok · 2 busy · 3 not held by you · 4 wait timeout · 1 error
 """
 import argparse
+import base64
 import errno
 import getpass
 import json
@@ -52,8 +53,10 @@ import os
 import re
 import signal
 import socket
+import struct
 import sys
 import time
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -1033,7 +1036,11 @@ class Room:
                     raise HelperError(f"free: no number for {', '.join(cfg['reserve'])}")
                 left = {k: free[k] - r - sum(unused(c, k) for c in claims)
                         for k, r in cfg["reserve"].items()}
-                self.pools[pool] = {"left": left, "claims": claims}
+                raw_total = free.get("total")
+                total = ({k: raw_total[k] for k in cfg["reserve"] if is_amount(raw_total.get(k))}
+                         if isinstance(raw_total, dict) else {})
+                self.pools[pool] = {"left": left, "free": {k: free[k] for k in cfg["reserve"]},
+                                    "total": total, "claims": claims}
             except HelperError as e:
                 self.pools[pool] = {"error": str(e), "claims": claims}
         return self.pools[pool]
@@ -1349,7 +1356,11 @@ def pool_row(pool):
     """Never an "owner" here: a pool is not held by one."""
     cfg, room = pool_config(pool), Room().look(pool)
     row = {"resource": pool, "description": cfg["description"], "unit": cfg["unit"],
-           "left": room.get("left"), "claims": room["claims"]}
+           "left": room.get("left"), "free": room.get("free"),
+           "reserve": dict(cfg["reserve"]), "keep": list(cfg["keep"]),
+           "claims": room["claims"]}
+    if room.get("total"):
+        row["total"] = room["total"]
     if "error" in room:
         row["error"] = room["error"]
     return row
@@ -1602,10 +1613,241 @@ def cmd_release(a):
     return rc
 
 
+COLOR_OK = "#34b357"
+COLOR_WARN = "#e08e24"
+COLOR_BAD = "#e05d44"
+KIND_LABEL = {"mem": "Memory", "disk": "Storage"}
+
+
+def short_unit(unit):
+    return unit[0] if unit in ("GB", "MB", "TB") else unit
+
+
+def short_amount(v, unit):
+    v = max(v, 0)
+    n = f"{round(v):g}" if v >= 10 else f"{round(v, 1):g}"
+    return f"{n}{short_unit(unit)}"
+
+
+def waiter_need(w_pool, kind):
+    want = (w_pool.get("want") or {}).get(kind, 0)
+    if not want:
+        return 0
+    have = (w_pool.get("have") or {}).get(kind, 0)
+    return max(want - have, want * REBUILD) if have else want
+
+
+def kind_waiters(row, kind):
+    """Waiters on `row` whose needed amount of `kind` exceeds what is left."""
+    left = max((row.get("left") or {}).get(kind, 0), 0)
+    pool = row["resource"]
+    out = []
+    for w in row.get("waiting") or ():
+        need = waiter_need((w.get("wants") or {}).get(pool) or {}, kind)
+        if need > left + 1e-9:
+            out.append((w, need))
+    return out
+
+
+def kind_color(row, kind):
+    if row["left"] is None or row["left"][kind] <= 0:
+        return COLOR_BAD
+    rsv = (row.get("reserve") or {}).get(kind, 0)
+    if kind_waiters(row, kind) or (rsv > 0 and row["left"][kind] < rsv):
+        return COLOR_WARN
+    return COLOR_OK
+
+
+def kind_frac(row, kind):
+    """Used/committed share of `kind` in [0, 1]; 1.0 only when left <= 0."""
+    left = row["left"][kind]
+    if left <= 0:
+        return 1.0
+    total = (row.get("total") or {}).get(kind)
+    if total and total > 0:
+        frac = max(0.0, min(1.0, (total - left) / total))
+    else:
+        free = (row.get("free") or {}).get(kind, left)
+        cap = free + sum(c["used"].get(kind, 0) for c in row["claims"])
+        frac = 1.0 if cap <= 0 else max(0.0, min(1.0, (cap - left) / cap))
+    return min(frac, 0.96)
+
+
+def kind_reserve_pos(row, kind):
+    total = (row.get("total") or {}).get(kind)
+    rsv = (row.get("reserve") or {}).get(kind, 0)
+    if total and total > 0 and rsv > 0:
+        pos = (total - rsv) / total
+        if 0.08 <= pos <= 0.94:
+            return pos
+    return None
+
+
+def gauge_bar(row, kind, width=10):
+    frac = kind_frac(row, kind)
+    if row["left"][kind] <= 0:
+        return "█" * width
+    filled = min(round(frac * width), width - 1)
+    return "█" * filled + "░" * (width - filled)
+
+
+def _png_chunk(tag, data):
+    return (struct.pack(">I", len(data)) + tag + data
+            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+
+def _blend_px(buf, idx, r, g, b, a):
+    if a <= 0:
+        return
+    sa = min(255, int(a)) / 255.0
+    da = buf[idx + 3] / 255.0
+    oa = sa + da * (1.0 - sa)
+    if oa > 0:
+        inv = da * (1.0 - sa)
+        buf[idx] = int((r * sa + buf[idx] * inv) / oa)
+        buf[idx + 1] = int((g * sa + buf[idx + 1] * inv) / oa)
+        buf[idx + 2] = int((b * sa + buf[idx + 2] * inv) / oa)
+        buf[idx + 3] = int(oa * 255)
+
+
+def _pill_cov(x, y, x0, y0, x1, y1, r):
+    r = min(r, (x1 - x0) / 2.0, (y1 - y0) / 2.0)
+    cx = max(x0 + r, min(x + 0.5, x1 - r))
+    cy = max(y0 + r, min(y + 0.5, y1 - r))
+    dx, dy = (x + 0.5) - cx, (y + 0.5) - cy
+    return max(0.0, min(1.0, 0.5 - (math.hypot(dx, dy) - r)))
+
+
+def bar_png_b64(bars, w_pt, h_pt):
+    """Tiny @2x Retina RGBA PNG of one or more rounded pill bars (stdlib only)."""
+    w, h, n = w_pt * 2, h_pt * 2, len(bars)
+    buf = bytearray(w * h * 4)
+    if n <= 1:
+        pad_y, gap, bh = 2, 0, h - 4
+    elif n == 2:
+        pad_y, gap = 2, 6
+        bh = (h - 2 * pad_y - gap) // 2
+    else:
+        pad_y, gap = 2, 4
+        bh = max(4, (h - 2 * pad_y - gap * (n - 1)) // n)
+    r = bh / 2.0
+    for i, (frac, hex_col, rsv_pos) in enumerate(bars):
+        y0, y1, x0, x1 = pad_y + i * (bh + gap), pad_y + i * (bh + gap) + bh, 1, w - 1
+        c = hex_col.lstrip("#")
+        fr, fg, fb = int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16)
+        fill_x = x0 + (x1 - x0) * max(0.0, min(1.0, frac))
+        if 0 < frac < 1:
+            fill_x = max(x0 + bh, min(fill_x, x1 - 4))
+        for y in range(max(0, y0 - 1), min(h, y1 + 1)):
+            for x in range(w):
+                cov = _pill_cov(x, y, x0, y0, x1, y1, r)
+                if cov <= 0:
+                    continue
+                idx = (y * w + x) * 4
+                inner = _pill_cov(x, y, x0 + 1.2, y0 + 1.2, x1 - 1.2, y1 - 1.2, max(0.0, r - 1.2))
+                _blend_px(buf, idx, 130, 130, 138, 60 * cov)
+                if cov > inner:
+                    _blend_px(buf, idx, 135, 135, 145, 145 * (cov - inner))
+                if frac > 0:
+                    fcov = _pill_cov(x, y, x0, y0, fill_x, y1, r) * cov
+                    if fcov > 0:
+                        _blend_px(buf, idx, fr, fg, fb, 255 * fcov)
+                if rsv_pos and w >= 120:
+                    rx = x0 + (x1 - x0) * rsv_pos
+                    if abs((x + 0.5) - rx) < 1.0 and inner > 0.4:
+                        _blend_px(buf, idx, 255, 255, 255, 140 * inner)
+    raw = b"".join(b"\x00" + bytes(buf[y * w * 4:(y + 1) * w * 4]) for y in range(h))
+    png = (b"\x89PNG\r\n\x1a\n"
+           + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+           + _png_chunk(b"pHYs", struct.pack(">IIB", 5669, 5669, 1))
+           + _png_chunk(b"IDAT", zlib.compress(raw, 9))
+           + _png_chunk(b"IEND", b""))
+    return base64.b64encode(png).decode("ascii")
+
+
+def kind_claims(row, kind):
+    """Split a pool's claims touching `kind` into (active, kept_outputs)."""
+    keep = set(row.get("keep") or ())
+    active, kept_out = [], []
+    for c in row["claims"]:
+        if kind not in c["hold"] and not c["used"].get(kind):
+            continue
+        if not c.get("doing") and c.get("outputs") and kind in keep:
+            kept_out.append(c)
+        else:
+            active.append(c)
+    order = {"run": 0, "clean": 1, None: 2, "gone": 3}
+    active.sort(key=lambda c: (order.get(c.get("doing"), 4), -c["hold"].get(kind, 0), c["t"]))
+    kept_out.sort(key=lambda c: (-c["hold"].get(kind, 0), c["t"]))
+    return active, kept_out
+
+
+def kind_caption(row, kind, active, kept_out, include_left=True):
+    unit = row["unit"]
+    free = (row.get("free") or {}).get(kind)
+    total = (row.get("total") or {}).get(kind)
+    rsv = (row.get("reserve") or {}).get(kind, 0)
+    left = row["left"][kind]
+    parts = []
+    if include_left:
+        parts.append(f"{amount(max(left, 0), unit)} left")
+    if free is not None:
+        if total and total > 0:
+            parts.append(f"{amount(free)} / {amount(total, unit)} free")
+        else:
+            parts.append(f"{amount(free, unit)} free")
+    if rsv > 0:
+        rsv_s = f"{amount(rsv, unit)} reserve"
+        if left < -0.05:
+            rsv_s += f" ({amount(-left)} under)"
+        parts.append(rsv_s)
+    if active:
+        held = sum(c["hold"].get(kind, 0) for c in active)
+        parts.append(f"{len(active)} active ({amount(held, unit)})")
+    if kept_out:
+        held = sum(c["hold"].get(kind, 0) for c in kept_out)
+        parts.append(f"{len(kept_out)} kept ({amount(held, unit)})")
+    if not active and not kept_out:
+        parts.append("idle")
+    return " · ".join(parts)
+
+
+def kind_claim_text(c, kind, unit, is_kept, tag_kept=False):
+    hold, used = c["hold"].get(kind, 0), c["used"].get(kind, 0)
+    if not is_kept and used > 0 and (c.get("doing") == "run" or abs(used - hold) > 0.05):
+        size = f"{amount(used)} / {amount(hold, unit)}"
+    else:
+        size = amount(hold, unit)
+    state = {"run": " · running", "clean": " · cleaning", "gone": " · died"}.get(
+        c.get("doing"), " · kept" if is_kept and tag_kept else "")
+    note = f" — {c['note']}" if c.get("note") else ""
+    return f"{c['owner']} · {size} · {age_str(c['since'])}{state}{note}"
+
+
+def waiter_resources_text(t, pool_units):
+    wants = t.get("wants") if isinstance(t.get("wants"), dict) else {}
+    parts = []
+    for r in t["resources"]:
+        w = wants.get(r)
+        if isinstance(w, dict) and isinstance(w.get("want"), dict) and w["want"]:
+            unit = pool_units.get(r, "")
+            ask = ", ".join(f"{short_amount(v, unit)} {xbar_safe(k)}"
+                            for k, v in w["want"].items())
+            parts.append(f"{xbar_safe(r)} ({ask})")
+        else:
+            parts.append(xbar_safe(r))
+    return ", ".join(parts)
+
+
+def xbar_action(plugin, prefix, label, action, target):
+    """A SwiftBar submenu item that asks the plugin to run `action` on `target`."""
+    return (f'{prefix}{label} | bash="{plugin}" param1={action} param2={target} '
+            "terminal=false refresh=true")
+
+
 def xbar_force(plugin, name, label):
     """A SwiftBar submenu item that asks the plugin to force-release `name`."""
-    return (f'--{label} | bash="{plugin}" param1=force param2={name} '
-            "terminal=false refresh=true")
+    return xbar_action(plugin, "--", label, "force", name)
 
 
 def xbar_safe(s):
@@ -1616,6 +1858,140 @@ def xbar_safe(s):
     SwiftBar splits on every Unicode line break (\\v, \\f, \\x85, \\u2028,
     \\u2029, ...), not just \\r/\\n, so fold all of them via splitlines()."""
     return " ".join(str(s).splitlines()).replace("|", "¦")
+
+
+def xbar_title(rows, waiting, plugin=None):
+    held = [r for r in rows if r.get("owner")]
+    pools = [r for r in rows if "claims" in r]
+    counts = ([f"✋{len(held)}"] if held else []) + ([f"⏳{len(waiting)}"] if waiting else [])
+    if not pools:
+        return "dibs " + (" ".join(counts) or "✓")
+    bars, tip_parts, text_bars, err_pools, severity = [], [], [], [], 0
+    for p in pools:
+        if p["left"] is None:
+            err_pools.append(xbar_safe(p["resource"]))
+            tip_parts.append(f"{xbar_safe(p['resource'])}: error")
+            severity = 2
+            continue
+        items = []
+        for k in p["left"]:
+            col = kind_color(p, k)
+            severity = max(severity, 2 if col == COLOR_BAD else 1 if col == COLOR_WARN else 0)
+            bars.append((kind_frac(p, k), col, None))
+            lbl = xbar_safe(KIND_LABEL.get(k, k))
+            tip_parts.append(f"{lbl}: {amount(max(p['left'][k], 0), p['unit'])} left")
+            items.append(f"{xbar_safe(k)} {gauge_bar(p, k, 5)}")
+        text_bars.append(f"{xbar_safe(p['resource'])}: {', '.join(items)}"
+                         if len(pools) > 1 else " · ".join(items))
+    if plugin:
+        warn = f" {' '.join(f'{n} ⚠' for n in err_pools)}" if err_pools else ""
+        title = ("dibs " + " ".join(counts)).rstrip() + warn
+        params = []
+        if bars:
+            params.append(f"image={bar_png_b64(bars, 28, 15)}")
+        if err_pools:
+            params.append(f"color={COLOR_BAD}")
+        if tip_parts:
+            tip = xbar_safe(" · ".join(tip_parts)).replace('"', "'")
+            params.append(f'tooltip="{tip}"')
+        return f"{title} | {' '.join(params)}" if params else title
+    head = " ".join(counts) or ("✓" if severity < 2 else "")
+    parts = [head, *text_bars, *(f"{n} ⚠" for n in err_pools)]
+    title = "dibs " + " · ".join(p for p in parts if p)
+    color = {2: COLOR_BAD, 1: COLOR_WARN}.get(severity)
+    return f"{title} | color={color}" if color else title
+
+
+def xbar_pool_lines(r, plugin):
+    """Render a pool's kinds (e.g. Memory & Storage) as bar-first visual blocks."""
+    pool, name, unit = r["resource"], xbar_safe(r["resource"]), r["unit"]
+    can_act = bool(plugin and isinstance(pool, str) and NAME_RE.match(pool))
+    sym = " symbolize=false" if plugin else ""
+    lines = [f"{name} | color=gray size=11"]
+    if r["left"] is None:
+        lines.append(f"{name} — {xbar_safe(left_str(r))} | color={COLOR_BAD}{sym}")
+        for c in r["claims"]:
+            lines.append(f"--{xbar_safe(claim_line(c, unit))} | length=72{sym}")
+        return lines
+    kinds = list(r["left"])
+    labels = {k: xbar_safe(KIND_LABEL.get(k, k)) for k in kinds}
+    lw = max((len(s) for s in labels.values()), default=0)
+    for k in kinds:
+        color = kind_color(r, k)
+        if plugin:
+            img = bar_png_b64([(kind_frac(r, k), color, kind_reserve_pos(r, k))], 88, 10)
+            tip = xbar_safe(f"{amount(max(r['left'][k], 0), unit)} left").replace('"', "'")
+            lines.append(f"{labels[k]} | color={color} image={img} tooltip=\"{tip}\"")
+        else:
+            lines.append(f"{labels[k]:<{lw}}  {gauge_bar(r, k)} | font=Menlo size=12 color={color}")
+        active, kept_out = kind_claims(r, k)
+        waiters = kind_waiters(r, k)
+        sub = []
+        if active:
+            held_sum = sum(c["hold"].get(k, 0) for c in active)
+            used_sum = sum(c["used"].get(k, 0) for c in active)
+            detail = (f"{amount(used_sum)} / {amount(held_sum, unit)}"
+                      if used_sum > 0 else amount(held_sum, unit))
+            sub.append(f"--Active ({len(active)} · {detail}) | color=gray size=11")
+            for c in active:
+                sub.append(f"--{xbar_safe(kind_claim_text(c, k, unit, False))}"
+                           f" | length=72{sym}")
+                if (can_act and c.get("doing") != "clean"
+                        and isinstance(c.get("id"), str) and NAME_RE.match(c["id"])):
+                    sub.append(xbar_action(plugin, "----", "Force release…",
+                                           "force-pool", f"{pool}:{c['id']}"))
+        if kept_out:
+            if sub:
+                sub.append("-----")
+            reclaim = sum(c["hold"].get(k, 0) for c in kept_out)
+            sub.append(f"--Kept outputs ({len(kept_out)} · {amount(reclaim, unit)} reclaimable)"
+                       " | color=gray size=11")
+            for c in kept_out:
+                sub.append(f"--{xbar_safe(kind_claim_text(c, k, unit, True))}"
+                           f" | length=72{sym}")
+                if (can_act and isinstance(c.get("id"), str) and NAME_RE.match(c["id"])):
+                    sz = c["hold"].get(k, 0)
+                    lbl = f"Clean output ({amount(sz, unit)})…" if sz > 0 else "Clean output…"
+                    sub.append(xbar_action(plugin, "----", lbl,
+                                           "clean-claim", f"{pool}:{c['id']}"))
+            if can_act and len(kept_out) >= 2:
+                sub.append("-----")
+                sub.append(xbar_action(plugin, "--",
+                                       f"Clean all kept outputs ({amount(reclaim, unit)})…",
+                                       "clean-kept", pool))
+        if waiters:
+            if sub:
+                sub.append("-----")
+            sub.append(f"--Waiting on {labels[k].lower()} ({len(waiters)}) | color=gray size=11")
+            for w, need in waiters:
+                sub.append(f"--⏳ {xbar_safe(w['owner'])} · needs {amount(need, unit)}"
+                           f" · {age_str(w['since'])} | length=72{sym}")
+        lines.extend(sub)
+        lines.append(f"  {xbar_safe(kind_caption(r, k, active, kept_out))}"
+                     " | size=11 color=gray trim=false")
+    return lines
+
+
+def watch_pool_lines(r):
+    """Render a pool's kinds (Memory & Storage) for `dibs watch`."""
+    unit = r["unit"]
+    if r["left"] is None:
+        return [f"  🔴 {r['resource']}: {left_str(r)}"]
+    kinds = list(r["left"])
+    labels = {k: KIND_LABEL.get(k, k) for k in kinds}
+    lw = max((len(s) for s in labels.values()), default=0)
+    dots = {COLOR_OK: "🟢", COLOR_WARN: "🟡", COLOR_BAD: "🔴"}
+    lines = [f"  📦 {r['resource']}"]
+    for k in kinds:
+        dot = dots[kind_color(r, k)]
+        active, kept_out = kind_claims(r, k)
+        cap = kind_caption(r, k, active, kept_out)
+        lines.append(f"    {dot} {labels[k]:<{lw}}  {gauge_bar(r, k)}  — {cap}")
+        for c in active:
+            lines.append(f"       {kind_claim_text(c, k, unit, False)}")
+        for c in kept_out:
+            lines.append(f"       {kind_claim_text(c, k, unit, True, tag_kept=True)}")
+    return lines
 
 
 def cmd_status(a):
@@ -1634,29 +2010,36 @@ def cmd_status(a):
         return 0
     if a.xbar:
         held = [r for r in rows if r.get("owner")]
+        pools = [r for r in rows if "claims" in r]
+        devices = [r for r in rows if "claims" not in r]
         waiting = live_tickets()
-        counts = ([f"✋{len(held)}"] if held else []) + ([f"⏳{len(waiting)}"] if waiting else [])
-        print("dibs " + (" ".join(counts) or "✓"))
+        plugin = os.environ.get("SWIFTBAR_PLUGIN_PATH")  # SwiftBar sets it; xbar doesn't
+        print(xbar_title(rows, waiting, plugin))
         print("---")
         if not rows:
             print("no resources.json yet | color=gray")
-        plugin = os.environ.get("SWIFTBAR_PLUGIN_PATH")  # SwiftBar sets it; xbar doesn't
-        for r in rows:
+        for i, r in enumerate(pools):
+            if i:
+                print("---")
+            for line in xbar_pool_lines(r, plugin):
+                print(line)
+        if pools and devices:
+            print("---")
+            free_devs = sum(1 for r in devices if not r.get("owner") and not r.get("missing"))
+            held_devs = sum(1 for r in devices if r.get("owner"))
+            summary = (f" · {held_devs} held, {free_devs} free"
+                       if held_devs else f" · {free_devs} free")
+            print(f"Devices{summary} | color=gray size=11")
+        for r in devices:
             name = xbar_safe(r["resource"])
-            if "claims" in r:
-                color = "#e05d44" if r.get("waiting") or r["left"] is None else "#44a05d"
-                print(f"{name} — {xbar_safe(left_str(r))} | color={color}")
-                for c in r["claims"]:
-                    print(f"--{xbar_safe(claim_line(c, r['unit']))}")
-                continue
             if not r.get("owner"):
                 print(f"{name} — {xbar_safe(r['missing'])} | color=gray" if r.get("missing")
-                      else f"{name} — free | color=#44a05d")
+                      else f"{name} — free | color={COLOR_OK}")
                 continue
             note = f" · {xbar_safe(r['note'])}" if r.get("note") else ""
             grp = f" · {xbar_safe(r['group'])}" if r.get("group") else ""
             grp += f" · {xbar_safe(r['missing'])}" if r.get("missing") else ""
-            print(f"{name} — {xbar_safe(r['owner'])}{note}{grp} | color=#e05d44")
+            print(f"{name} — {xbar_safe(r['owner'])}{note}{grp} | color={COLOR_BAD}")
             if (plugin and isinstance(r["resource"], str)
                     and NAME_RE.match(r["resource"])):
                 print(xbar_force(plugin, r["resource"], f"Force release {name}…"))
@@ -1667,11 +2050,15 @@ def cmd_status(a):
                     print(xbar_force(plugin, r["group"],
                                      f"Force release group {xbar_safe(r['group'])} ({members})…"))
         if waiting:
+            pool_units = {r["resource"]: r["unit"] for r in pools}
+            sym = " symbolize=false" if plugin else ""
             print("---")
-            print("Waiting | color=gray")
+            print(f"Waiting ({len(waiting)}) | color=gray size=11" if pools
+                  else "Waiting | color=gray")
             for t in waiting:
-                resources = ", ".join(xbar_safe(x) for x in t["resources"])
-                print(f"⏳ {xbar_safe(t['owner'])} · {age_str(t['since'])} — {resources}")
+                resources = waiter_resources_text(t, pool_units)
+                tail = f" | length=72{sym}" if pools else ""
+                print(f"⏳ {xbar_safe(t['owner'])} · {age_str(t['since'])} — {resources}{tail}")
         return 0
     if not rows:
         print(NO_REGISTRY, file=sys.stderr)
@@ -1803,7 +2190,8 @@ def cmd_watch(a):
                 print("  " + NO_REGISTRY)
             for r in rows:
                 if "claims" in r:
-                    print("  📦 " + pool_text(r).replace("\n", "\n  "))
+                    for line in watch_pool_lines(r):
+                        print(line)
                 elif r.get("owner"):
                     print("  🔴 " + holder_line(r["resource"], r))
                 elif r.get("missing"):

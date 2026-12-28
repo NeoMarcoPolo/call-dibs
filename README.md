@@ -211,7 +211,7 @@ gets the claim as JSON on stdin and answers in JSON:
 
 | call | answer |
 |---|---|
-| `free` | `{"mem": 19.3, "disk": 27.0}`: free right now |
+| `free` | `{"mem": 19.3, "disk": 27.0}`: free right now (optional `"total": {"mem": 48, "disk": 460}` for capacity gauges in the UI) |
 | `env` | environment variables for the job |
 | `have` | optional: `{"have": {"disk": 11.3}, "had": ["/…/build"]}`, the old output the command in `argv` (run in `cwd`) will write over. Leave it out and every job claims its whole estimate. `had` comes back in later calls: count it in `used`, never delete it in `clean` |
 | `used` | `{"used": {"mem": 9.1, "disk": 3.2}, "outputs": ["/…/build"]}`; count the claim's `devices` (`[{"name", "kind", "id"}]`) in `used`, also when `doing` isn't `"run"` and there is no job, and leave out `other_devices`, which belong to another claim; add `roots` for the folders it works in; `seen`, if you add it, comes back next time. In the last call `final` is true, `ended` says when the job ended and `shared` lists other claims' output |
@@ -235,11 +235,15 @@ cp -r skills/dibs ~/.claude/skills/
 
 ## Menu bar (macOS)
 
-See the ledger at a glance: `dibs ✋2 ⏳1` in the top bar when two things
-are claimed and one claim is waiting, `dibs ✓` when everything is free,
-and who-has-what in the dropdown. Under SwiftBar each claimed resource
-also has **Force release…**, behind a confirm dialog — for holders that
-are gone. Install [SwiftBar](https://swiftbar.app), then add the plugin:
+See the ledger at a glance: `dibs ✋2 ⏳1` in the top bar (plus stacked
+**Memory** and **Storage** bar indicators when a pool is configured),
+`dibs ✓` when everything is free, and dedicated **Memory** and **Storage**
+bars above the device list in the dropdown — with free space, reserve,
+active claims, kept build outputs, and who is waiting on each tucked below
+and inside submenus. Under SwiftBar each claimed device and active pool
+claim has **Force release…**, and kept build outputs have **Clean output…**
+/ **Clean all kept outputs…**, all behind confirm dialogs. Install
+[SwiftBar](https://swiftbar.app), then add the plugin:
 
 ```sh
 open "swiftbar://addplugin?src=https://raw.githubusercontent.com/NeoMarcoPolo/call-dibs/main/contrib/dibs.5s.sh"

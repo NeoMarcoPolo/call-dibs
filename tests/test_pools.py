@@ -39,7 +39,10 @@ if state.get("vanish") == verb and (here / "build").exists():
 if verb == "clean" and state.get("later"):
     print(json.dumps({"deleted": [], "left": [], "later": [[OUT, "in use by java"]]}))
     sys.exit()
-print(json.dumps({"free": state["free"], "env": {"JOB_ENV": claim.get("id")},
+free_ans = dict(state["free"])
+if "total" in state:
+    free_ans["total"] = state["total"]
+print(json.dumps({"free": free_ans, "env": {"JOB_ENV": claim.get("id")},
                   "used": {"used": used, "outputs": state.get("outputs", [])},
                   "have": {"have": state.get("have", {}), "had": state.get("had", [])},
                   "stop": {}, "clean": {"deleted": [OUT], "left": []}}[verb]))
@@ -815,6 +818,9 @@ d.main()"""
         rows = json.loads(self.dibs("status", "--json").stdout)
         row, = [r for r in rows if r["resource"] == "mac"]
         self.assertNotIn("owner", row)
+        self.assertEqual(row["free"], {"mem": 27, "disk": 40})
+        self.assertEqual(row["reserve"], {"mem": 6, "disk": 10})
+        self.assertEqual(row["keep"], ["disk"])
         self.assertEqual([c["owner"] for c in row["claims"]], ["a"])
         self.assertEqual([w["owner"] for w in row["waiting"]], ["b"])
         self.assertEqual([r["resource"] for r in rows], ["gpu", "mac", "phone"])
@@ -822,7 +828,69 @@ d.main()"""
         self.assertIn("mac: 7 GB mem, 25 GB disk left to claim", text)
         self.assertRegex(text, r'  a: 14 GB mem, 5 GB disk \(\d+s\) — "why"')
         self.assertRegex(text, r"  queue: b \(\d+s")
-        self.assertIn("mac — 7 GB mem, 25 GB disk left", self.dibs("status", "--xbar").stdout)
+        xbar = self.dibs("status", "--xbar").stdout
+        self.assertRegex(xbar, r"^dibs ⏳1 · mem [█░]{5} · disk [█░]{5} \| color=#e08e24\n")
+        self.assertRegex(xbar, r"Memory\s+[█░]{10} \| font=Menlo size=12 color=#e08e24")
+        self.assertRegex(xbar, r"Storage\s+[█░]{10} \| font=Menlo size=12 color=#34b357")
+        self.assertIn("7 GB left · 27 GB free · 6 GB reserve", xbar)
+        self.assertIn("25 GB left · 40 GB free · 10 GB reserve", xbar)
+        self.assertIn("--Waiting on memory (1)", xbar)
+        self.assertNotIn("--Waiting on storage", xbar)
+        self.assertIn("mac (14G mem, 5G disk)", xbar)
+
+    def test_xbar_memory_and_storage_ui_and_actions(self):
+        self.state(total={"mem": 48, "disk": 460})
+        out2 = str(self.dir.resolve() / "build2")
+        os.mkdir(out2)
+        # Two kept build outputs (different sizes), then disk drops below reserve.
+        self.state(outputs=[self.out], used={"mem": 1, "disk": 0.5})
+        self.assertEqual(self.dibs("run", "mac:mem=1,disk=2", "--", *OK, owner="small").returncode, 0)
+        self.state(outputs=[out2], used={"mem": 1, "disk": 2.5})
+        self.assertEqual(self.dibs("run", "mac:mem=1,disk=3", "--", *OK, owner="big").returncode, 0)
+        self.state(free={"mem": 24, "disk": 3}, used={"mem": 0, "disk": 0})
+        self.assertEqual(self.dibs("claim", "mac:mem=4", "--note", "sim", owner="runner").returncode, 0)
+        # Waiter needs 2 GB mem (fits) and 4 GB disk (blocked).
+        self.waiter("mac:mem=2,disk=4", owner="waiter")
+        self.assertTrue(self.wait_for(lambda: len(self.tickets()) == 1))
+
+        plain = self.dibs("status", "--xbar").stdout
+        self.assertRegex(plain, r"^dibs ⏳1 · mem [█░]{5} · disk █████ \| color=#e05d44\n")
+        self.assertIn("14 GB left · 24 / 48 GB free · 6 GB reserve · 1 active (4 GB)", plain)
+        self.assertIn("0 GB left · 3 / 460 GB free · 10 GB reserve (7 under) · 2 kept (3 GB)", plain)
+        self.assertIn("Storage  ██████████ | font=Menlo size=12 color=#e05d44", plain)
+        self.assertLess(plain.index("--big · 2.5 GB"), plain.index("--small · 0.5 GB"))
+        self.assertIn("--Waiting on storage (1)", plain)
+        self.assertNotIn("--Waiting on memory", plain)
+        self.assertNotIn("Clean output", plain)
+        self.assertNotIn("Force release", plain)
+
+        bar = self.dibs("status", "--xbar",
+                        SWIFTBAR_PLUGIN_PATH="/x/My Plugins/dibs.5s.sh").stdout
+        top = bar.splitlines()[0]
+        self.assertRegex(top, r'^dibs ⏳1 \| image=iVBOR[A-Za-z0-9+/=]+ tooltip="Memory: 14 GB left · Storage: 0 GB left"$')
+        self.assertRegex(bar, r'\nMemory \| color=#34b357 image=iVBOR[A-Za-z0-9+/=]+ tooltip="14 GB left"\n')
+        self.assertRegex(bar, r'\nStorage \| color=#e05d44 image=iVBOR[A-Za-z0-9+/=]+ tooltip="0 GB left"\n')
+        self.assertIn('----Force release… | bash="/x/My Plugins/dibs.5s.sh" param1=force-pool param2=mac:', bar)
+        self.assertIn('----Clean output (2.5 GB)… | bash="/x/My Plugins/dibs.5s.sh" param1=clean-claim param2=mac:', bar)
+        self.assertIn('--Clean all kept outputs (3 GB)… | bash="/x/My Plugins/dibs.5s.sh" param1=clean-kept param2=mac ', bar)
+
+    def test_xbar_pool_sanitizes_ledger_text(self):
+        evil = "a | b\x85--Fake | bash=/usr/bin/say hi"
+        self.assertEqual(self.dibs("claim", "mac:mem=2", "--note", evil, owner="bad|owner").returncode, 0)
+        out = self.dibs("status", "--xbar",
+                        SWIFTBAR_PLUGIN_PATH="/x/dibs.5s.sh").stdout
+        lines = out.splitlines()
+        self.assertFalse(any(l.startswith("--Fake") for l in lines), out)
+        claim_row = next(l for l in lines if "bad¦owner" in l)
+        self.assertEqual(claim_row.count("|"), 1, claim_row)
+        self.assertIn("a ¦ b", claim_row)
+
+    def test_xbar_pool_error_drops_checkmark(self):
+        self.state(broken="free")
+        out = self.dibs("status", "--xbar").stdout
+        self.assertTrue(out.startswith("dibs mac ⚠ | color=#e05d44\n"), out)
+        self.assertNotIn("✓", out.splitlines()[0])
+        self.assertIn("mac — can't tell what is free", out)
 
     def test_every_finished_job_is_logged_with_its_peak(self):
         self.state(used={"mem": 9, "disk": 0})
