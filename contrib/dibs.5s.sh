@@ -8,7 +8,7 @@
 # ".5s" in the filename = refresh every 5 s.
 #
 # <xbar.title>call-dibs</xbar.title>
-# <xbar.version>v0.4.1</xbar.version>
+# <xbar.version>v0.5.0</xbar.version>
 # <xbar.desc>Who has claimed which shared device, memory, or storage (dibs ledger)</xbar.desc>
 # <xbar.dependencies>python3,dibs</xbar.dependencies>
 #

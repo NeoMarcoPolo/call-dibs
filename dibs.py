@@ -15,11 +15,11 @@ with `dibs release <r> --force` (loud on purpose).
 
 Ledger dir:  $DIBS_DIR   (default ~/.dibs)
 Owner id:    $DIBS_OWNER (default user@host:pid<ppid> — set a stable one!)
-Resources:   $DIBS_DIR/resources.json — you write it by hand, once:
+Resources:   $DIBS_DIR/resources.json — you write it by hand or enable
+             official plugins with `dibs plugin add <name>`:
              {"gpu-0": "the shared GPU", "phone-a": "test phone"}
-             Only defined names can be claimed. dibs never edits this file.
-             It can also name a helper that says which devices are connected
-             right now (see README, "Devices that come and go").
+             Only defined names can be claimed. Claim/release/status never
+             edit this file; only `dibs plugin add/remove` does.
 
 Claiming several resources in one call takes them all-or-nothing and forms
 a group (auto-named, or `--as NAME`); release the group to drop them all:
@@ -66,7 +66,7 @@ except ImportError:  # Windows
     fcntl = None
     import msvcrt
 
-__version__ = "0.4.1"
+__version__ = "0.5.0"
 
 LEDGER = Path(os.environ.get("DIBS_DIR", Path.home() / ".dibs"))
 QUEUE = LEDGER / "queue"  # one ticket per waiting claim
@@ -75,6 +75,8 @@ BUSY_WAIT = 10  # seconds to wait out another process holding a lock file (Windo
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 POOLS = LEDGER / "pools"  # one folder per pool, one file per claim
 DEVICES = LEDGER / "devices.json"  # connected devices seen so far: name -> id, and since when gone
+PLUGINS = LEDGER / "plugins"  # optional user drop-in plugins
+BUNDLED_PLUGINS = Path(__file__).resolve().parent / "dibs_plugins"
 LAPSE = 15 * 60  # seconds a pool claim may sit there before anything runs on it
 REBUILD = 0.25  # a job that writes over its old output still needs this share of its size
 
@@ -434,31 +436,116 @@ def take_all(resources, owner, note, group, claims=None):
     return None
 
 
-# --- devices that come and go -------------------------------------------------
+# --- plugins ------------------------------------------------------------------
 
-def is_device_list(entry):
-    return isinstance(entry, dict) and "devices" in entry
+def _is_plugin_path(ref):
+    return (os.sep in ref or "/" in ref or "\\" in ref
+            or ref.startswith(("~", ".")) or ref.endswith(".py"))
 
 
-def device_helper(loaded={}):
-    """The module that knows what is connected to this machine, or None."""
-    path = next((os.path.expanduser(e["devices"]) for e in (registry() or {}).values()
-                 if is_device_list(e)), None)
-    if path and path not in loaded:
+def resolve_plugin(ref):
+    """Turn a plugin name or path into a filesystem path, or raise FileNotFoundError."""
+    if _is_plugin_path(ref):
+        return os.path.expanduser(ref)
+    stems = (ref, ref.replace("-", "_"))
+    for folder in (PLUGINS, BUNDLED_PLUGINS):
+        if not folder.is_dir():
+            continue
+        for stem in stems:
+            candidate = folder / f"{stem}.py"
+            if candidate.is_file():
+                return str(candidate)
+    raise FileNotFoundError(f"unknown plugin {ref!r} (see: dibs plugin list)")
+
+
+def load_plugin(path, loaded={}):
+    """Load a Python plugin file once per process."""
+    key = os.path.abspath(path)
+    if key not in loaded:
+        import hashlib
         import importlib.util
-        spec = importlib.util.spec_from_file_location("dibs_devices", path)
+        mod_name = "dibs_plugin_" + hashlib.sha1(key.encode()).hexdigest()[:12]
+        spec = importlib.util.spec_from_file_location(mod_name, key)
+        if spec is None or spec.loader is None:
+            raise OSError(f"cannot load plugin {path!r}")
         module = importlib.util.module_from_spec(spec)
         sys.dont_write_bytecode = True
         spec.loader.exec_module(module)
-        loaded[path] = module
-    return loaded.get(path)
+        loaded[key] = module
+    return loaded[key]
+
+
+def discover_plugins():
+    """All official (bundled) and user (~/.dibs/plugins) plugins with PLUGIN metadata."""
+    found = {}
+    for source, folder in (("official", BUNDLED_PLUGINS), ("user", PLUGINS)):
+        if not folder.is_dir():
+            continue
+        for p in sorted(folder.glob("*.py")):
+            if p.name.startswith("_"):
+                continue
+            try:
+                mod = load_plugin(str(p))
+                meta = getattr(mod, "PLUGIN", None)
+            except Exception:
+                continue
+            if (isinstance(meta, dict) and isinstance(meta.get("name"), str)
+                    and meta.get("type") in ("devices", "pool")):
+                found[meta["name"]] = {**meta, "source": source, "path": str(p)}
+    return dict(sorted(found.items()))
+
+
+def write_registry(reg):
+    LEDGER.mkdir(parents=True, exist_ok=True)
+    path = LEDGER / "resources.json"
+    tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}")
+    tmp.write_text(json.dumps(reg, indent=2) + "\n")
+    wait_out_busy(lambda: os.replace(tmp, path))
+
+
+# --- devices that come and go -------------------------------------------------
+
+def is_device_list(entry):
+    return isinstance(entry, dict) and (
+        "devices" in entry
+        or (("plugins" in entry or "plugin" in entry) and "reserve" not in entry)
+    )
+
+
+def device_refs(reg=None):
+    """Return (plugin_refs, ignored_ids) across every device-list entry in resources.json."""
+    refs, ignore = [], set()
+    for e in (registry() or {} if reg is None else reg).values():
+        if not is_device_list(e):
+            continue
+        for key in ("devices", "plugin", "plugins"):
+            val = e.get(key)
+            if isinstance(val, str):
+                refs.append(val)
+            elif isinstance(val, list):
+                refs.extend(x for x in val if isinstance(x, str))
+        if isinstance(e.get("ignore"), list):
+            ignore.update(str(x) for x in e["ignore"])
+    return refs, ignore
+
+
+def device_helpers():
+    """Return ([(ref, module), ...], [(ref, error), ...]) for configured device plugins."""
+    refs, _ = device_refs()
+    loaded, errors = [], []
+    for ref in refs:
+        try:
+            loaded.append((ref, load_plugin(resolve_plugin(ref))))
+        except Exception as e:
+            errors.append((ref, e))
+    return loaded, errors
 
 
 def live_devices(start=False):
     """{name: {"kind", "id", "what", "there", "why"?, "gone"?}}: every device
     seen so far and whether it can be used right now. A new one gets its name
-    here and keeps it. `start` lets the helper start what it needs to look."""
-    if not any(is_device_list(e) for e in (registry() or {}).values()):
+    here and keeps it. `start` lets plugins start what they need to look."""
+    if not device_refs()[0]:
         return {}
     live, news = match_devices(start)
     if news is not None:  # look again under the lock: someone may have seen something newer
@@ -481,11 +568,47 @@ def match_devices(start, naming=False):
     except ValueError as e:  # edited by hand; writing over it would lose the names
         raise SystemExit(f"dibs: {DEVICES} is not valid JSON: {e}")
     before = json.dumps(known)
+    _, ignore = device_refs()
+    helpers, load_errors = device_helpers()
+    found, failed, forget, owners = [], {}, set(), {}
+    covered_kinds = set()
+    unknown_err = load_errors[0][1] if load_errors else None
+    for _ref, helper in helpers:
+        meta = getattr(helper, "PLUGIN", None)
+        declared = list(meta.get("kinds", ())) if isinstance(meta, dict) else []
+        try:
+            p_found, p_failed = helper.look(start)
+            for d in p_found:
+                if d.get("id") in ignore:
+                    continue
+                found.append(d)
+                owners[(d["kind"], d["id"])] = helper
+                covered_kinds.add(d["kind"])
+            for k, why in p_failed.items():
+                failed[k] = why
+                covered_kinds.add(k)
+            forget |= set(getattr(helper, "FORGET", ()))
+            covered_kinds.update(declared)
+        except Exception as e:  # whatever is wrong with it, claims in line keep their place
+            if declared:
+                for k in declared:
+                    failed[k] = e
+                    covered_kinds.add(k)
+            else:
+                unknown_err = unknown_err or e
+    if unknown_err is not None:
+        # A plugin whose kinds aren't known failed: protect all uncovered known devices.
+        for d in known.values():
+            if d["kind"] not in covered_kinds:
+                failed.setdefault(d["kind"], unknown_err)
+
+    def ask_name(d):
+        helper = owners.get((d["kind"], d["id"]))
+        return helper.name(d) if helper and hasattr(helper, "name") else d["kind"]
+
     try:
-        helper = device_helper()
-        found, failed = helper.look(start)
-        live = match(known, found, failed, set(helper.FORGET), helper.name if naming else None)
-    except Exception as e:  # whatever is wrong with it, claims in line keep their place
+        live = match(known, found, failed, forget, ask_name if naming else None)
+    except Exception as e:
         known = json.loads(before)
         live = match(known, [], {d["kind"]: e for d in known.values()})
     return live, None if json.dumps(known) == before else known
@@ -575,11 +698,17 @@ class Ears:
     def connect(self):
         """Listen for devices, or listen again after the other side stopped."""
         self.hang_up()
-        try:
-            helper = device_helper()
-            lines, folders = helper.listen() if helper else ([], [])
-        except Exception:
-            lines, folders = [None], []
+        lines, folders = [], []
+        helpers, load_errors = device_helpers()
+        if load_errors:
+            lines.append(None)
+        for _ref, helper in helpers:
+            try:
+                p_lines, p_folders = helper.listen() if hasattr(helper, "listen") else ([], [])
+                lines.extend(p_lines)
+                folders.extend(p_folders)
+            except Exception:
+                lines.append(None)
         for folder in folders:
             self.watch(folder)
         for line in filter(None, lines):
@@ -633,6 +762,17 @@ def read_some(line):
 
 # --- pools: resources you claim an amount of ---------------------------------
 
+def pool_refs(entry):
+    """Plugin/helper references configured on a pool entry."""
+    if isinstance(entry.get("plugins"), list):
+        return [x for x in entry["plugins"] if isinstance(x, str)]
+    if isinstance(entry.get("plugin"), str):
+        return [entry["plugin"]]
+    if isinstance(entry.get("helper"), str):
+        return [entry["helper"]]
+    return []
+
+
 def pool_config(name, reg=None):
     """The pool's settings, or None if `name` isn't a pool."""
     entry = (registry() or {} if reg is None else reg).get(name)
@@ -640,11 +780,14 @@ def pool_config(name, reg=None):
         return None
     cfg = {"pool": name, "description": "", "unit": "", "keep": [],
            "forget_after_hours": 24, "measure_every": 5, "helper_timeout": 5, **entry}
+    refs = pool_refs(cfg)
     reserve = cfg.get("reserve")
-    if not (NAME_RE.match(name) and isinstance(cfg.get("helper"), str) and reserve
+    if not (NAME_RE.match(name) and refs and reserve
             and isinstance(reserve, dict) and all(is_amount(v) for v in reserve.values())):
-        raise SystemExit(f'dibs: pool {name!r} in resources.json needs "helper" and "reserve", '
-                         'such as {"mem": 6}')
+        raise SystemExit(f'dibs: pool {name!r} in resources.json needs "plugins"/"helper" '
+                         'and "reserve", such as {"mem": 6}')
+    cfg["helpers"] = refs
+    cfg["use_plugins"] = "plugins" in entry or "plugin" in entry
     return cfg
 
 
@@ -662,15 +805,12 @@ class HelperError(Exception):
     pass
 
 
-def ask_helper(cfg, verb, claim=None, timeout=None):
-    """Run the pool's helper: the claim goes in as JSON, a JSON object comes out."""
+def _run_helper_subprocess(helper_path, pool_name, verb, claim, timeout):
     import subprocess
-    helper = os.path.expanduser(cfg["helper"])
-    argv = ([sys.executable] if helper.endswith(".py") else []) + [helper, verb]
+    argv = ([sys.executable] if helper_path.endswith(".py") else []) + [helper_path, verb]
     try:
-        r = subprocess.run(argv, input=json.dumps(dict(claim or {}, pool=cfg["pool"])),
-                           capture_output=True, encoding="utf-8",
-                           timeout=timeout or cfg["helper_timeout"])
+        r = subprocess.run(argv, input=json.dumps(dict(claim or {}, pool=pool_name)),
+                           capture_output=True, encoding="utf-8", timeout=timeout)
         out = json.loads(r.stdout) if r.returncode == 0 else None
     except (OSError, ValueError, subprocess.TimeoutExpired) as e:
         raise HelperError(f"{verb}: {e}")
@@ -678,6 +818,107 @@ def ask_helper(cfg, verb, claim=None, timeout=None):
         last = (r.stderr.strip().splitlines() or [f"exit {r.returncode}"])[-1]
         raise HelperError(f"{verb}: {last}")
     return out
+
+
+def _call_pool_ref(ref, cfg, verb, claim, timeout):
+    """Invoke one pool plugin (in-process for bare plugin names, subprocess for paths)."""
+    try:
+        path = resolve_plugin(ref)
+    except OSError as e:
+        raise HelperError(f"{verb}: {e}")
+    if cfg.get("use_plugins") and not _is_plugin_path(ref):
+        try:
+            mod = load_plugin(path)
+        except Exception as e:
+            raise HelperError(f"{ref} {verb}: {e}")
+        fn = getattr(mod, verb, None)
+        if fn is None:
+            if verb == "free":
+                raise HelperError(f"{ref}: plugin has no free()")
+            return {}
+        try:
+            out = fn(dict(claim or {}, pool=cfg["pool"]))
+        except Exception as e:
+            raise HelperError(f"{ref} {verb}: {e}")
+        if not isinstance(out, dict):
+            raise HelperError(f"{ref} {verb}: expected dict")
+        return out
+    return _run_helper_subprocess(path, cfg["pool"], verb, claim, timeout)
+
+
+def _merge_list(dst, items):
+    if isinstance(items, list):
+        for item in items:
+            if item not in dst:
+                dst.append(item)
+
+
+def ask_helper(cfg, verb, claim=None, timeout=None):
+    """Run the pool's helper or composed plugins and return the merged JSON object."""
+    refs = cfg["helpers"]
+    limit = timeout or cfg["helper_timeout"]
+    if len(refs) == 1 and not cfg.get("use_plugins"):
+        return _call_pool_ref(refs[0], cfg, verb, claim, limit)
+    if verb == "free":
+        merged, total = {}, {}
+        for ref in refs:
+            ans = _call_pool_ref(ref, cfg, verb, claim, limit)
+            for k, v in ans.items():
+                if k == "total" and isinstance(v, dict):
+                    total.update(v)
+                else:
+                    merged[k] = v
+        if total:
+            merged["total"] = total
+        return merged
+    if verb == "used":
+        used, outputs, roots, seen_map = {}, [], [], {}
+        had_outputs = had_roots = had_seen = False
+        old_seen = (claim or {}).get("seen") if isinstance((claim or {}).get("seen"), dict) else {}
+        for ref in refs:
+            sub_claim = dict(claim or {})
+            if len(refs) > 1 and ref in old_seen:
+                sub_claim["seen"] = old_seen[ref]
+            ans = _call_pool_ref(ref, cfg, verb, sub_claim, limit)
+            if isinstance(ans.get("used"), dict):
+                used.update(ans["used"])
+            if isinstance(ans.get("outputs"), list):
+                had_outputs = True
+                _merge_list(outputs, ans["outputs"])
+            if isinstance(ans.get("roots"), list):
+                had_roots = True
+                _merge_list(roots, ans["roots"])
+            if "seen" in ans:
+                had_seen = True
+                seen_map[ref] = ans["seen"]
+        out = {"used": used}
+        if had_outputs:
+            out["outputs"] = outputs
+        if had_roots:
+            out["roots"] = roots
+        if had_seen:
+            out["seen"] = seen_map[refs[0]] if len(refs) == 1 else seen_map
+        return out
+    if verb == "have":
+        have, had = {}, []
+        for ref in refs:
+            ans = _call_pool_ref(ref, cfg, verb, claim, limit)
+            if isinstance(ans.get("have"), dict):
+                have.update(ans["have"])
+            _merge_list(had, ans.get("had"))
+        return {"have": have, "had": had}
+    if verb == "clean":
+        deleted, left, later = [], [], []
+        for ref in refs:
+            ans = _call_pool_ref(ref, cfg, verb, claim, limit)
+            _merge_list(deleted, ans.get("deleted"))
+            _merge_list(left, ans.get("left"))
+            _merge_list(later, ans.get("later"))
+        return {"deleted": deleted, "left": left, "later": later}
+    merged = {}
+    for ref in refs:
+        merged.update(_call_pool_ref(ref, cfg, verb, claim, limit))
+    return merged
 
 
 class ledger_lock:
@@ -1433,7 +1674,18 @@ def keep_place(t):
         while not done.wait(STALE / 5):
             heartbeat(t)
     side = threading.Thread(target=beat, daemon=True)
-    side.start()
+    # Mask termination signals on the heartbeat thread so Linux always delivers
+    # them to the main thread (interrupting Ears.wait() immediately).
+    block = (hasattr(signal, "pthread_sigmask")
+             and {s for s in (getattr(signal, "SIGTERM", None),
+                              getattr(signal, "SIGINT", None),
+                              getattr(signal, "SIGHUP", None)) if s})
+    prev = signal.pthread_sigmask(signal.SIG_BLOCK, block) if block else None
+    try:
+        side.start()
+    finally:
+        if prev is not None:
+            signal.pthread_sigmask(signal.SIG_SETMASK, prev)
 
     def end():
         done.set()
@@ -2206,6 +2458,240 @@ def cmd_watch(a):
         return 0
 
 
+def _parse_reserve_override(spec):
+    out = {}
+    for part in spec.split(","):
+        kind, eq, num = part.partition("=")
+        if not eq or not kind or not re.match(r"^\d{1,9}(\.\d+)?\Z", num) or kind in out:
+            raise SystemExit(f"dibs: bad --reserve {spec!r} (expected e.g. mem=8 or mem=8,disk=12)")
+        v = float(num)
+        out[kind] = int(v) if v.is_integer() else v
+    return out
+
+
+def _enabled_plugins(reg):
+    where = {}
+    for key, entry in (reg or {}).items():
+        if is_device_list(entry):
+            for ref in device_refs({key: entry})[0]:
+                where.setdefault(ref, []).append(key)
+        elif isinstance(entry, dict):
+            for ref in pool_refs(entry):
+                where.setdefault(ref, []).append(key)
+    return where
+
+
+def _load_plugin_meta(ref, catalog):
+    if ref in catalog:
+        return ref, catalog[ref]
+    if _is_plugin_path(ref):
+        path = os.path.expanduser(ref)
+        if not os.path.isfile(path):
+            raise SystemExit(f"dibs: plugin file not found: {ref}")
+        try:
+            mod = load_plugin(path)
+            meta = getattr(mod, "PLUGIN", None)
+        except Exception as e:
+            raise SystemExit(f"dibs: could not load plugin {ref!r}: {e}")
+        if not (isinstance(meta, dict) and meta.get("type") in ("devices", "pool")):
+            raise SystemExit(f"dibs: {ref!r} does not define a valid PLUGIN dict")
+        return ref, {**meta, "source": "path", "path": path}
+    raise SystemExit(f"dibs: unknown plugin {ref!r} (available: {', '.join(catalog) or 'none'})")
+
+
+def cmd_plugin(a):
+    catalog = discover_plugins()
+    if a.plugin_cmd == "list":
+        where = _enabled_plugins(registry() or {})
+        rows = []
+        for name, meta in catalog.items():
+            locs = where.get(name, [])
+            rows.append({
+                "name": name,
+                "type": meta["type"],
+                "source": meta["source"],
+                "description": meta.get("description", ""),
+                "enabled": bool(locs),
+                "where": locs,
+            })
+        if a.json:
+            print(json.dumps(rows, indent=2))
+            return 0
+        if not rows:
+            print("no plugins found")
+            return 0
+        nw = max(len(r["name"]) for r in rows)
+        sw = max(len(
+            ("enabled" if r["where"] == ["devices"]
+             else f"enabled ({', '.join(r['where'])})" if r["where"] else "-")
+        ) for r in rows)
+        for r in rows:
+            st = ("enabled" if r["where"] == ["devices"]
+                  else f"enabled ({', '.join(r['where'])})" if r["where"] else "-")
+            tag = " [user]" if r["source"] == "user" else ""
+            print(f"{r['name']:<{nw}}  {r['type']:<7}  {st:<{sw}}  {r['description']}{tag}")
+        return 0
+
+    if a.plugin_cmd == "add":
+        targets = [_load_plugin_meta(ref, catalog) for ref in a.names]
+        overrides = _parse_reserve_override(a.reserve) if a.reserve else {}
+        if overrides:
+            known_kinds = {k for _, m in targets if m["type"] == "pool"
+                           for k in (m.get("reserve") or ())}
+            extra = sorted(set(overrides) - known_kinds)
+            if extra:
+                raise SystemExit(f"dibs: --reserve kind(s) {', '.join(extra)} not provided by "
+                                 f"{', '.join(a.names)}")
+        if a.pool and not NAME_RE.match(a.pool):
+            raise SystemExit(f"dibs: bad pool name {a.pool!r}")
+        with ledger_lock(LEDGER / "resources.lock"):
+            reg = registry() or {}
+            changed = False
+            for ref, meta in targets:
+                if meta["type"] == "devices":
+                    key = next((k for k, v in reg.items() if is_device_list(v)), "devices")
+                    entry = reg.get(key)
+                    if entry is None:
+                        reg[key] = {"plugins": [ref]}
+                        changed = True
+                        print(f"enabled {ref} (devices)")
+                        continue
+                    cur = list(device_refs({key: entry})[0])
+                    if ref in cur:
+                        print(f"{ref}: already enabled")
+                        continue
+                    updated = {k: v for k, v in entry.items()
+                               if k not in ("devices", "plugin", "plugins")}
+                    updated["plugins"] = cur + [ref]
+                    reg[key] = updated
+                    changed = True
+                    print(f"enabled {ref} (devices)")
+                else:
+                    pool = a.pool or meta.get("pool") or ref
+                    if not NAME_RE.match(pool):
+                        raise SystemExit(f"dibs: bad pool name {pool!r}")
+                    existing = reg.get(pool)
+                    if existing is None:
+                        rsv = {k: overrides.get(k, v)
+                               for k, v in (meta.get("reserve") or {}).items()}
+                        entry = {
+                            "description": meta.get("pool_description")
+                            or meta.get("description", ""),
+                            "plugins": [ref],
+                            "unit": meta.get("unit", ""),
+                            "reserve": rsv,
+                        }
+                        if meta.get("keep"):
+                            entry["keep"] = list(meta["keep"])
+                        reg[pool] = entry
+                        changed = True
+                        print(f"enabled {ref} in pool {pool}")
+                        continue
+                    if not isinstance(existing, dict) or is_device_list(existing):
+                        raise SystemExit(f"dibs: {pool!r} is already defined as a non-pool "
+                                         "resource; pick another with --pool")
+                    if ("helper" in existing and "plugins" not in existing
+                            and "plugin" not in existing):
+                        raise SystemExit(f"dibs: pool {pool!r} uses custom helper "
+                                         f"{existing['helper']!r}; remove it or pass --pool NAME")
+                    cur = pool_refs(existing)
+                    already_in = ref in cur
+                    if not already_in:
+                        existing.pop("plugin", None)
+                        existing["plugins"] = cur + [ref]
+                    rsv = dict(existing.get("reserve") or {})
+                    rsv_changed = False
+                    for k, v in (meta.get("reserve") or {}).items():
+                        new_v = overrides[k] if k in overrides else rsv.get(k, v)
+                        if rsv.get(k) != new_v:
+                            rsv[k] = new_v
+                            rsv_changed = True
+                    existing["reserve"] = rsv
+                    if not existing.get("unit") and meta.get("unit"):
+                        existing["unit"] = meta["unit"]
+                    if not existing.get("description"):
+                        existing["description"] = (meta.get("pool_description")
+                                                   or meta.get("description", ""))
+                    if meta.get("keep"):
+                        keep = list(existing.get("keep") or ())
+                        for k in meta["keep"]:
+                            if k not in keep:
+                                keep.append(k)
+                        existing["keep"] = keep
+                    if already_in and not rsv_changed:
+                        print(f"{ref}: already enabled in pool {pool}")
+                    else:
+                        changed = True
+                        verb = "updated" if already_in else "enabled"
+                        print(f"{verb} {ref} in pool {pool}")
+            if changed:
+                write_registry(reg)
+        return 0
+
+    if a.plugin_cmd == "remove":
+        with ledger_lock(LEDGER / "resources.lock"):
+            reg = registry()
+            if not reg:
+                for ref in a.names:
+                    print(f"{ref}: not enabled")
+                return 0
+            changed = False
+            for ref in a.names:
+                removed_from = []
+                for key in list(reg):
+                    entry = reg[key]
+                    if is_device_list(entry):
+                        if a.pool:
+                            continue
+                        cur = device_refs({key: entry})[0]
+                        if ref not in cur:
+                            continue
+                        rest = [x for x in cur if x != ref]
+                        if rest:
+                            updated = {k: v for k, v in entry.items()
+                                       if k not in ("devices", "plugin", "plugins")}
+                            updated["plugins"] = rest
+                            reg[key] = updated
+                        else:
+                            del reg[key]
+                        removed_from.append(key)
+                    elif isinstance(entry, dict) and (not a.pool or key == a.pool):
+                        cur = pool_refs(entry)
+                        if ref not in cur:
+                            continue
+                        rest = [x for x in cur if x != ref]
+                        if not rest:
+                            del reg[key]
+                        else:
+                            entry.pop("plugin", None)
+                            entry.pop("helper", None)
+                            entry["plugins"] = rest
+                            drop_meta = catalog.get(ref) or {}
+                            keep_kinds = {k for r in rest
+                                          for k in ((catalog.get(r) or {}).get("reserve") or ())}
+                            for k in (drop_meta.get("reserve") or ()):
+                                if k not in keep_kinds and isinstance(entry.get("reserve"), dict):
+                                    entry["reserve"].pop(k, None)
+                            if isinstance(entry.get("keep"), list):
+                                keep_keep = {k for r in rest
+                                             for k in ((catalog.get(r) or {}).get("keep") or ())}
+                                entry["keep"] = [k for k in entry["keep"]
+                                                 if k not in (drop_meta.get("keep") or ())
+                                                 or k in keep_keep]
+                                if not entry["keep"]:
+                                    entry.pop("keep", None)
+                        removed_from.append(key)
+                if removed_from:
+                    changed = True
+                    print(f"disabled {ref} ({', '.join(removed_from)})")
+                else:
+                    print(f"{ref}: not enabled")
+            if changed:
+                write_registry(reg)
+        return 0
+    return 1
+
+
 def main():
     p = argparse.ArgumentParser(
         prog="dibs", description=__doc__,
@@ -2268,6 +2754,21 @@ def main():
     sp = sub.add_parser("watch", help="live terminal view of the ledger")
     sp.add_argument("--poll", type=int, default=2)
     sp.set_defaults(fn=cmd_watch)
+
+    sp = sub.add_parser("plugin", help="list, enable, or disable dibs plugins")
+    psub = sp.add_subparsers(dest="plugin_cmd", required=True)
+    pl = psub.add_parser("list", help="list available official and user plugins")
+    pl.add_argument("--json", action="store_true")
+    pl.set_defaults(fn=cmd_plugin)
+    pa = psub.add_parser("add", help="enable one or more plugins in resources.json")
+    pa.add_argument("names", nargs="+", metavar="plugin", help="plugin name or .py path")
+    pa.add_argument("--pool", help="target pool name for pool plugins (default: plugin's pool)")
+    pa.add_argument("--reserve", help="override reserve amounts, e.g. mem=8,disk=12")
+    pa.set_defaults(fn=cmd_plugin)
+    pr = psub.add_parser("remove", help="disable one or more plugins in resources.json")
+    pr.add_argument("names", nargs="+", metavar="plugin", help="plugin name or .py path")
+    pr.add_argument("--pool", help="only remove from this pool")
+    pr.set_defaults(fn=cmd_plugin)
 
     # Split `run` at the first -- ourselves: argparse drops it, and then a
     # command with a -- of its own gets cut in the wrong place.

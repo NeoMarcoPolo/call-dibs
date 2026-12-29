@@ -60,7 +60,8 @@ Tell `dibs` what you share. Write `~/.dibs/resources.json` once, by hand:
 ```
 
 Only these names can be claimed, so a typo can't silently create a new lock.
-`dibs` never edits this file.
+Claim, release, and status never edit this file; only `dibs plugin add/remove`
+does when you opt into plugins.
 
 ## Use
 
@@ -72,6 +73,7 @@ Only these names can be claimed, so a typo can't silently create a new lock.
 | `dibs wait <r...> [--timeout N]` | block until free, without claiming |
 | `dibs run <r> -- <cmd...>` | claim → run → always release |
 | `dibs watch` | live terminal view |
+| `dibs plugin list\|add\|remove` | list, enable, or disable official or user plugins |
 
 Exit codes: `0` ok · `2` busy · `3` not yours · `4` wait timeout · `1` error.
 
@@ -122,14 +124,46 @@ Your place lasts only while the wait is running: time out, Ctrl-C, or get
 killed and you're out of line (a retry starts at the back). `dibs status`
 shows the line under each resource; `--json` rows gain a `waiting` list.
 
+### Plugins
+
+Basic `dibs` is just the lock ledger — no plugins are enabled until you add
+them. Official stdlib-only plugins ship with `call-dibs` and can be toggled
+from the CLI:
+
+```sh
+dibs plugin list
+dibs plugin add android-devices ios-devices ios-simulators android-emulators
+dibs plugin add mac-memory mac-storage                    # composed "mac" pool
+dibs plugin add mac-memory --pool box --reserve mem=8     # custom pool/reserve
+dibs plugin remove ios-simulators
+```
+
+| plugin | type | what it adds |
+|---|---|---|
+| `android-devices` | devices | Connected USB Android phones (via `adb`) |
+| `android-emulators` | devices | Local Android Virtual Devices (AVDs) |
+| `ios-devices` | devices | Connected USB iPhones (macOS `usbmuxd`) |
+| `ios-simulators` | devices | Xcode iOS Simulators (macOS `CoreSimulator`) |
+| `mac-memory` | pool | macOS free memory (minus swap) and job/simulator memory footprint |
+| `mac-storage` | pool | macOS free disk space accounting (no build cleaning) |
+
+Pool plugins compose under one pool entry (`"plugins": ["mac-memory", "mac-storage"]`),
+and device plugins compose under `"devices"` (with optional `"ignore": ["<serial>"]`
+to skip a personal device). Drop your own `.py` plugins into `~/.dibs/plugins/`
+(with a `PLUGIN = {"name": ..., "type": "devices"|"pool", ...}` dict) and they
+appear in `dibs plugin list` alongside the official ones.
+
 ### Devices that come and go
 
-Instead of writing down every phone, let a helper say which ones are connected
-right now:
+Instead of writing down every phone, enable device plugins (`dibs plugin add
+android-devices ios-devices`) or point at a custom helper file:
 
 ```json
-{ "devices": { "devices": "~/.dibs/my_devices.py" } }
+{ "devices": { "plugins": ["android-devices", "ios-devices"] } }
 ```
+
+(Legacy single-helper syntax `{ "devices": { "devices": "~/.dibs/my_devices.py" } }`
+continues to work too.)
 
 A device is added by itself the first time it is seen, under a name made from
 what it calls itself (`Pixel 3` becomes `pixel-3`), and can be claimed right

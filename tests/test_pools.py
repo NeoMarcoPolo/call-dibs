@@ -295,10 +295,12 @@ class PoolTest(unittest.TestCase):
                 self.assertIn("(needs 20, 8 left)", r.stderr)
 
     def test_waiter_ahead_counts_what_it_has(self):
+        (self.dir / "queue").mkdir(exist_ok=True)  # avoid a kqueue wake on LEDGER when p joins
         self.state(have={"disk": 18}, had=[self.out], free={"mem": 27, "disk": 14})
         p = self.spawn("run", "--wait", "--poll", "30", f"mac:{JOBS['out']}", "--", *SLEEP,
                        owner="a")
         self.assertTrue(self.wait_for(self.tickets))
+        self.assertIn("queued for", p.stderr.readline())  # past ledger_lock and into wait
         self.addCleanup(lambda: p.poll() is None and (p.terminate(), p.wait(timeout=15)))
         if hasattr(signal, "SIGSTOP"):  # or it hears the next line and starts
             p.send_signal(signal.SIGSTOP)
