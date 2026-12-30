@@ -66,7 +66,7 @@ except ImportError:  # Windows
     fcntl = None
     import msvcrt
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 
 LEDGER = Path(os.environ.get("DIBS_DIR", Path.home() / ".dibs"))
 QUEUE = LEDGER / "queue"  # one ticket per waiting claim
@@ -975,6 +975,13 @@ def start_doing(pool, c, what):
     return fd
 
 
+def stop_doing(fd):
+    """Let go of the claim's .run file. Always before the claim is dropped: Windows
+    doesn't delete a file that is open, not even for the program that has it open."""
+    unlock_fd(fd)
+    os.close(fd)
+
+
 def is_doing(pool, c):
     if not c.get("doing"):
         return False
@@ -1050,6 +1057,9 @@ def tidy_pool(cfg):
             write_claim(pool, c)
         elif look_at_devices(cfg, c):
             write_claim(pool, c)
+    for p in (POOLS / pool).glob("*.run"):  # of a run whose claim was broken, and that was killed after
+        if not p.with_suffix(".json").exists() and not is_doing(pool, {"id": p.stem, "doing": "run"}):
+            unlink_lock(p)
     return pool_claims(pool)
 
 
@@ -1396,6 +1406,9 @@ def take_pools(a, room, wants, devices, owner, group):
         return why
     finally:
         if not done:  # a device was taken, or something broke halfway
+            if a.run_fd is not None:
+                stop_doing(a.run_fd)
+                a.run_fd = None
             for pool, before, c in undo:
                 write_claim(pool, before) if before else drop_claim(pool, c)
 
@@ -1433,7 +1446,9 @@ def give_back(pool, cid, force=False, if_older_than=None):
                 state = "running" if c["doing"] == "run" else "being cleaned"
                 print(f"{pool}: {c['job']} is still {state} ({c['id']})", file=sys.stderr)
                 return 3
-            drop_claim(pool, c)  # its command may still write there: delete nothing
+            # Its command may still write there: delete nothing. Its .run file is open in that
+            # command, so on Windows it goes when the run ends.
+            unlink_lock(claim_path(pool, c)) if os.name == "nt" else drop_claim(pool, c)
             print(f"broke {pool}:{c['job']} (was {c['owner']}); its output is still there")
             return 0
         if if_older_than and not is_forgotten(c, if_older_than):
@@ -1467,14 +1482,13 @@ def give_back(pool, cid, force=False, if_older_than=None):
         print(f"dibs: could not clean {pool}:{c['job']}, still yours: {e}", file=sys.stderr)
     later = (got or {}).get("later") or []  # in use right now, so still on the books
     with ledger_lock():
+        stop_doing(fd)
         if got is None or later:
             c.update(doing=None, t=time.time())
             c["outputs"] = [p for p, _ in later] or c["outputs"]
             write_claim(pool, c)
         else:
             drop_claim(pool, c)
-        unlock_fd(fd)
-        os.close(fd)
     if got is None:
         return 1
     if not later:
@@ -1575,9 +1589,10 @@ def run_in_pool(a, argv):
         # From here on, only free memory tells what the command left running in
         # the background: an adb server must not keep the claim alive for days.
         with ledger_lock():
+            stop_doing(a.run_fd)
             kept = claim_path(pool, c).exists() and settle(pool, c)
-            unlock_fd(a.run_fd)
-            os.close(a.run_fd)
+            if not kept:  # someone broke the claim while it ran
+                unlink_lock(claim_path(pool, c, "run"))
         peak = amounts(c["peak"], cfg["unit"])
         print(f"gave back {pool}:{c['job']}" + (f"; used at most {peak}" if peak else "") + (
             f"; its output stays. When you no longer need it: dibs release {pool}"

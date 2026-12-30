@@ -146,6 +146,7 @@ dibs plugin remove ios-simulators
 | `ios-simulators` | devices | Xcode iOS Simulators (macOS `CoreSimulator`) |
 | `mac-memory` | pool | macOS free memory (minus swap) and job/simulator memory footprint |
 | `mac-storage` | pool | macOS free disk space accounting (no build cleaning) |
+| `win-cpu` | pool | Windows processor threads: as many jobs as fill it, all one step below normal priority |
 
 Pool plugins compose under one pool entry (`"plugins": ["mac-memory", "mac-storage"]`),
 and device plugins compose under `"devices"` (with optional `"ignore": ["<serial>"]`
