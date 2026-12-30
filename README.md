@@ -288,6 +288,9 @@ Start the UI when you want it with `open -a SwiftBar`; quit it from the
 dropdown's **Quit** item. (SwiftBar only runs when launched — set it as a
 login item if you'd rather have it always there.)
 
+On Windows 10, `pythonw contrib/dibs_taskbar.pyw` puts the same in a few words
+left of the clock; click them for everything that is claimed.
+
 ## How it works
 
 One JSON file per resource under `~/.dibs/` (override with `DIBS_DIR`). A
