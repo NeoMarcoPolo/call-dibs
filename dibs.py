@@ -1569,9 +1569,12 @@ def run_in_pool(a, argv):
             except subprocess.TimeoutExpired:
                 pause = every  # the first look comes early, to catch short jobs
                 measure(cfg, c)
-                with ledger_lock():
-                    if claim_path(pool, c).exists():  # else someone broke it
-                        write_claim(pool, c)
+                try:
+                    with ledger_lock():
+                        if claim_path(pool, c).exists():  # else someone broke it
+                            write_claim(pool, c)
+                except OSError as e:  # busy, or the disk is full: the job must not end over that
+                    print(f"dibs: {pool}: could not write down what it uses: {e}", file=sys.stderr)
     except (HelperError, OSError) as e:
         print(f"dibs run: {e}", file=sys.stderr)
         rc = 127 if isinstance(e, FileNotFoundError) else 1
@@ -1588,15 +1591,19 @@ def run_in_pool(a, argv):
         wind_down(cfg, c, rc)
         # From here on, only free memory tells what the command left running in
         # the background: an adb server must not keep the claim alive for days.
-        with ledger_lock():
-            stop_doing(a.run_fd)
-            kept = claim_path(pool, c).exists() and settle(pool, c)
-            if not kept:  # someone broke the claim while it ran
-                unlink_lock(claim_path(pool, c, "run"))
-        peak = amounts(c["peak"], cfg["unit"])
-        print(f"gave back {pool}:{c['job']}" + (f"; used at most {peak}" if peak else "") + (
-            f"; its output stays. When you no longer need it: dibs release {pool}"
-            if kept else ""), file=sys.stderr)
+        try:
+            with ledger_lock():
+                stop_doing(a.run_fd)
+                kept = claim_path(pool, c).exists() and settle(pool, c)
+                if not kept:  # someone broke the claim while it ran
+                    unlink_lock(claim_path(pool, c, "run"))
+        except OSError as e:  # the next look at the pool does it; what counts here is how the job ended
+            print(f"dibs: could not give back {pool}:{c['job']} yet: {e}", file=sys.stderr)
+        else:
+            peak = amounts(c["peak"], cfg["unit"])
+            print(f"gave back {pool}:{c['job']}" + (f"; used at most {peak}" if peak else "") + (
+                f"; its output stays. When you no longer need it: dibs release {pool}"
+                if kept else ""), file=sys.stderr)
     return rc
 
 

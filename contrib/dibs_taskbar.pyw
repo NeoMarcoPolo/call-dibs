@@ -511,6 +511,10 @@ class Strip:
                     k.FindCloseChangeNotification(hs[got])
                     self.watch = {folder: h for folder, h in self.watch.items() if h != hs[got]}
                 read_at = read_at or time.monotonic() + SETTLE
+            elif got == 0xFFFFFFFF:  # the wait itself failed: start over with new watches, or this would go round and round
+                for h in hs:
+                    k.FindCloseChangeNotification(h)
+                self.watch = {}
             while u.PeekMessageW(ctypes.byref(message), None, 0, 0, 1):
                 if message.message == QUIT:
                     return
