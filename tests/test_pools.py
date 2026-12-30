@@ -12,17 +12,20 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_dibs import DIBS, DibsTest as _Base  # noqa: E402
 
-# A stand-in for the machine: numbers come from state.json, calls go to calls.log.
-HELPER = '''import json, sys, time
+# A stand-in for the machine: numbers come from state.json, each call leaves a file in calls.
+HELPER = '''import json, os, sys, time
 from pathlib import Path
 here = Path(__file__).resolve().parent
 verb = sys.argv[1]
 claim = json.load(sys.stdin)
 state = json.loads((here / "state.json").read_text())
-with open(here / "calls.log", "a") as f:
-    f.write(json.dumps([verb, claim.get("id"), claim.get("shared"),
-                        claim.get("final"), claim.get("pid"), claim.get("ended"),
-                        [d["name"] for d in claim.get("other_devices", [])]]) + "\\n")
+# One file a call: on Windows, two calls that add to one file cut each other's lines.
+call = here / "calls" / f"{time.time_ns():020}-{os.getpid()}"
+call.parent.mkdir(exist_ok=True)
+call.write_text(json.dumps([verb, claim.get("id"), claim.get("shared"),
+                            claim.get("final"), claim.get("pid"), claim.get("ended"),
+                            [d["name"] for d in claim.get("other_devices", [])]]))
+call.rename(call.with_suffix(".json"))
 used = dict(state.get("used", {}))
 if claim.get("devices"):  # each takes this much memory
     used["mem"] = used.get("mem", 0) + state.get("device_mem", 0) * len(claim["devices"])
@@ -80,8 +83,7 @@ class PoolTest(unittest.TestCase):
         os.replace(tmp, path)
 
     def calls(self, verb):
-        path = self.dir / "calls.log"
-        rows = [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+        rows = [json.loads(p.read_text()) for p in sorted((self.dir / "calls").glob("*.json"))]
         return [r for r in rows if r[0] == verb]
 
     def claims(self):
