@@ -1,6 +1,7 @@
 """Black-box tests for the dibs CLI. Stdlib only: python3 -m unittest discover tests"""
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,10 +13,27 @@ from pathlib import Path
 DIBS = str(Path(__file__).resolve().parent.parent / "dibs.py")
 
 
+def clean_up(tmp):
+    """On Windows, what a killed dibs had started can still write its last file here."""
+    try:
+        return tmp.cleanup()
+    except OSError:
+        pass
+    for left in range(40, -1, -1):
+        try:
+            return shutil.rmtree(tmp.name)
+        except FileNotFoundError:
+            return
+        except OSError:
+            if not left:
+                raise
+            time.sleep(0.25)
+
+
 class DibsTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)  # after any background dibs is stopped
+        self.addCleanup(clean_up, self.tmp)  # after any background dibs is stopped
         self.dir = Path(self.tmp.name)
         (self.dir / "resources.json").write_text(json.dumps(
             {"gpu": "RTX 4090", "phone": "test phone", "c2": "dev lock", "slider": "slider rig"}))

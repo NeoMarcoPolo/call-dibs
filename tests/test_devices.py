@@ -67,7 +67,7 @@ class DevicesTest(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(test_dibs.clean_up, self.tmp)
         self.dir = Path(self.tmp.name) / "ledger"
         self.mac = Path(self.tmp.name) / "mac"
         self.dir.mkdir()
